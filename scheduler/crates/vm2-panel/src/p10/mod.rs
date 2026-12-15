@@ -150,6 +150,10 @@ pub trait ModelCatalog: Send + Sync {
     fn policy_models(&self, platform: Platform) -> Value;
     /// `listOfficialModels()` (the Claude `effective` list).
     fn official_models(&self) -> Value;
+    /// `listImageToolModels()` (OpenAI/GPT `image_tools` list).
+    fn image_tools(&self) -> Value {
+        json!([])
+    }
     /// `seedModelCatalog()` + `syncClaudeKernelConfigs(project, routing)` after a Claude policy
     /// save / reset (kernel.json model directives).
     fn after_claude_policy_change(&self);
@@ -344,8 +348,15 @@ pub struct FileInterceptRules {
 
 impl FileInterceptRules {
     pub fn new(root: &std::path::Path) -> Self {
+        let primary = root.join("config").join("intercept-rules.json");
+        let legacy = root.join("src").join("config").join("intercept-rules.json");
+        let path = if primary.exists() || !legacy.exists() {
+            primary
+        } else {
+            legacy
+        };
         Self {
-            path: root.join("config").join("intercept-rules.json"),
+            path,
             current: Arc::new(parking_lot::RwLock::new(Value::Array(Vec::new()))),
         }
     }

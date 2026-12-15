@@ -50,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
+        .thread_stack_size(8 * 1024 * 1024)
         .thread_name("kin-gw-worker")
         .build()?;
 
@@ -227,8 +228,15 @@ async fn run_gateway(
     let control_plane = if route_ownership.any_rust_mounted() {
         if let Some(w) = wired.as_ref() {
             Some(
-                ControlPlaneRuntime::start(&cfg, Arc::clone(&engine), w, Arc::clone(&handover))
-                    .await,
+                ControlPlaneRuntime::start(
+                    &cfg,
+                    Arc::clone(&engine),
+                    w,
+                    Arc::clone(&handover),
+                    Arc::clone(&route_ownership),
+                    Arc::clone(&restoring_flag),
+                )
+                .await,
             )
         } else {
             warn!("control-plane route group assigned to rust but gateway-store is unavailable");
@@ -387,7 +395,7 @@ async fn run_gateway(
                             },
                             async move {
                                 if let Some(cp) = cp_demote {
-                                    cp.finish_handover_demote();
+                                    cp.finish_handover_demote().await;
                                 }
                             },
                         )
@@ -407,9 +415,16 @@ async fn run_gateway(
                                 .as_ref()
                                 .map(|cp| cp.deferred_keys())
                                 .unwrap_or_default();
+                            let cp_recycle = cp_gone.clone();
                             handover_gone
                                 .run_exclusive_pass(
                                     deferred,
+                                    async move {
+                                        match cp_recycle {
+                                            Some(cp) => cp.recycle_stale_codex_kernels().await,
+                                            None => events::empty_codex_recycled(),
+                                        }
+                                    },
                                     async move {
                                         match cp_gone {
                                             Some(cp) => cp.mark_exclusive_pass().await,
@@ -452,11 +467,18 @@ async fn run_gateway(
                         .as_ref()
                         .map(|cp| cp.deferred_keys())
                         .unwrap_or_default();
+                    let cp_recycle = control_plane.clone();
                     let cp_excl = control_plane.clone();
                     handover
                         .handle_sighup_bluegreen(
                             node_supervisor.as_ref(),
                             deferred,
+                            async move {
+                                match cp_recycle {
+                                    Some(cp) => cp.recycle_stale_codex_kernels().await,
+                                    None => events::empty_codex_recycled(),
+                                }
+                            },
                             async move {
                                 match cp_excl {
                                     Some(cp) => cp.mark_exclusive_pass().await,

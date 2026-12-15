@@ -906,6 +906,172 @@ fn append_collected_blocks_to_items(items: &mut Vec<FlatItem>, blocks: &[FlatBlo
 
 const GEMINI_TOOL_CONTINUATION_TTL: Duration = Duration::from_secs(30 * 60);
 const GEMINI_TOOL_CONTINUATION_MAX: usize = 2048;
+const GEMINI_SESSION_PRESET_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const GEMINI_SESSION_PRESET_MAX: usize = 4096;
+
+fn normalize_frozen_gemini_preset(raw: Option<&str>) -> CompactString {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .as_str()
+    {
+        "zero" | "0" | "replace" | "zero-inject" | "0-inject" | "0inject" | "override" => {
+            CompactString::const_new("zero")
+        }
+        _ => CompactString::const_new("official_full"),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StoredSessionPreset {
+    preset: CompactString,
+    updated_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct GeminiSessionPresetInner {
+    next_seq: u64,
+    entries: HashMap<String, StoredSessionPreset>,
+    order: VecDeque<(String, u64)>,
+}
+
+impl GeminiSessionPresetInner {
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((key, seq)) = self.order.front() {
+            match self.entries.get(key) {
+                None => {
+                    self.order.pop_front();
+                }
+                Some(stored) if stored.seq != *seq => {
+                    self.order.pop_front();
+                }
+                Some(stored)
+                    if now.duration_since(stored.updated_at) > GEMINI_SESSION_PRESET_TTL
+                        || self.entries.len() > GEMINI_SESSION_PRESET_MAX =>
+                {
+                    let (k, _) = self.order.pop_front().unwrap();
+                    self.entries.remove(&k);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn get_fresh(&mut self, key: &str, now: Instant) -> Option<CompactString> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|s| now.duration_since(s.updated_at) > GEMINI_SESSION_PRESET_TTL);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let preset = self.entries.get(key)?.preset.clone();
+        let seq = self.bump_seq();
+        self.entries.insert(
+            key.to_owned(),
+            StoredSessionPreset {
+                preset: preset.clone(),
+                updated_at: now,
+                seq,
+            },
+        );
+        self.order.push_back((key.to_owned(), seq));
+        self.prune(now);
+        Some(preset)
+    }
+
+    fn upsert(&mut self, key: String, preset: CompactString, now: Instant) {
+        let seq = self.bump_seq();
+        self.entries.insert(
+            key.clone(),
+            StoredSessionPreset {
+                preset,
+                updated_at: now,
+                seq,
+            },
+        );
+        self.order.push_back((key, seq));
+        self.prune(now);
+    }
+}
+
+/// Per-session frozen CRAGGemini prompt preset (`"official_full"` vs `"zero"`).
+/// Turn 1 freezes the active global preset so in-flight sessions keep their original mode
+/// across multi-turn chats & tool continuations when the operator toggles the global mode,
+/// while brand-new sessions pick up the latest global mode.
+#[derive(Default)]
+pub struct GeminiSessionPresetStore {
+    inner: Mutex<GeminiSessionPresetInner>,
+}
+
+impl GeminiSessionPresetStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolve a previously frozen preset for `(session_key, conv_id)` or freeze `default_preset`.
+    pub fn resolve_or_freeze(
+        &self,
+        session_key: Option<&str>,
+        conv_id: Option<&str>,
+        default_preset: Option<&str>,
+    ) -> CompactString {
+        let fallback = normalize_frozen_gemini_preset(default_preset);
+        let sk = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("s:{s}"));
+        let ck = conv_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("c:{s}"));
+        if sk.is_none() && ck.is_none() {
+            return fallback;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return fallback;
+        };
+        let now = Instant::now();
+        let existing = ck
+            .as_deref()
+            .and_then(|k| guard.get_fresh(k, now))
+            .or_else(|| sk.as_deref().and_then(|k| guard.get_fresh(k, now)));
+        let chosen = existing.unwrap_or(fallback);
+        if let Some(k) = sk {
+            guard.upsert(k, chosen.clone(), now);
+        }
+        if let Some(k) = ck {
+            guard.upsert(k, chosen.clone(), now);
+        }
+        chosen
+    }
+
+    /// Mirror a turn's frozen preset onto a newly reported upstream `conversation_id`.
+    pub fn remember_conv_id(&self, conv_id: &str, preset: Option<&str>) {
+        let trimmed = conv_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        guard.upsert(
+            format!("c:{trimmed}"),
+            normalize_frozen_gemini_preset(preset),
+            now,
+        );
+    }
+}
 
 /// Sticky tool-continuation binding recorded when CRAGGemini emits tool call(s)
 /// with `awaiting_tool_results: true`. Lets subsequent zero-token local tool-drain
@@ -2983,19 +3149,6 @@ fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
     cjk + non_cjk_bytes.div_ceil(3)
 }
 
-fn value_has_cache_control(v: &Value) -> bool {
-    match v {
-        Value::Object(map) => {
-            if map.get("cache_control").is_some_and(|cc| !cc.is_null()) {
-                return true;
-            }
-            map.values().any(value_has_cache_control)
-        }
-        Value::Array(arr) => arr.iter().any(value_has_cache_control),
-        _ => false,
-    }
-}
-
 fn estimate_value_tokens(v: &Value) -> u64 {
     match v {
         Value::String(s) => estimate_str_tokens_cjk_aware(s),
@@ -3010,67 +3163,100 @@ fn estimate_value_tokens(v: &Value) -> u64 {
     }
 }
 
-/// Estimate `(is_large_cold, estimated_uncached_tokens)` for Anthropic requests
-/// (parity with `src/lib/pool/quota-request-risk.mjs`).
-pub(crate) fn estimate_anthropic_large_cold(
-    raw_body: &[u8],
-    routing_raw: &Value,
-) -> (bool, Option<u64>) {
+#[derive(Clone, Copy)]
+struct AnthropicPromptRisk {
+    full: u64,
+    initial: u64,
+    threshold: u64,
+}
+
+impl AnthropicPromptRisk {
+    fn for_attempt(self, attempt_no: u32) -> (bool, Option<u64>) {
+        // A switch may land on a different account. Do not carry over a cache discount.
+        let tokens = if attempt_no > 1 {
+            self.full
+        } else {
+            self.initial
+        };
+        (self.threshold > 0 && tokens >= self.threshold, Some(tokens))
+    }
+}
+
+fn estimate_anthropic_large_cold(raw_body: &[u8], routing_raw: &Value) -> AnthropicPromptRisk {
     let threshold = routing_raw
         .get("quota")
         .and_then(|q| q.get("large_cold_uncached_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(100_000);
+    let fallback = AnthropicPromptRisk {
+        full: raw_body.len() as u64 / 4,
+        initial: raw_body.len() as u64 / 4,
+        threshold,
+    };
     if raw_body.len() < 32_000 {
-        return (false, Some((raw_body.len() as u64) / 4));
+        return AnthropicPromptRisk {
+            threshold: 0,
+            ..fallback
+        };
     }
     let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
-        let est = (raw_body.len() as u64) / 4;
-        return (threshold > 0 && est >= threshold, Some(est));
+        return fallback;
     };
-    let has_cc = value_has_cache_control(&val);
-    let mut segments: Vec<(bool, u64)> = Vec::new();
-    let mut push_segment = |item: &Value| {
-        segments.push((value_has_cache_control(item), estimate_value_tokens(item)));
+    // Only an explicit block breakpoint in the historical prefix is a hint.
+    // A tool schema/property named cache_control is data, not a cache hit.
+    let messages = val.get("messages").and_then(Value::as_array);
+    let last_assistant = messages.and_then(|msgs| {
+        msgs.iter()
+            .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("assistant"))
+    });
+    let mut full = 0;
+    let mut prefix = 0;
+    let mut push_segment = |item: &Value, historical: bool| {
+        full += estimate_value_tokens(item);
+        if historical
+            && item
+                .get("cache_control")
+                .and_then(|cc| cc.get("type"))
+                .and_then(Value::as_str)
+                == Some("ephemeral")
+        {
+            prefix = full;
+        }
     };
     if let Some(sys) = val.get("system") {
         if let Some(arr) = sys.as_array() {
             for item in arr {
-                push_segment(item);
+                push_segment(item, last_assistant.is_some());
             }
         } else {
-            push_segment(sys);
+            push_segment(sys, last_assistant.is_some());
         }
     }
     if let Some(tools) = val.get("tools").and_then(Value::as_array) {
         for tool in tools {
-            push_segment(tool);
+            push_segment(tool, last_assistant.is_some());
         }
     }
-    if let Some(msgs) = val.get("messages").and_then(Value::as_array) {
-        for msg in msgs {
+    if let Some(msgs) = messages {
+        for (i, msg) in msgs.iter().enumerate() {
+            let historical = last_assistant.is_some_and(|last| i <= last);
             if let Some(arr) = msg.get("content").and_then(Value::as_array) {
                 for block in arr {
-                    push_segment(block);
+                    push_segment(block, historical);
                 }
             } else {
-                push_segment(msg);
+                push_segment(msg, historical);
             }
         }
     }
-    let uncached = if has_cc {
-        if let Some(last_cc_idx) = segments.iter().rposition(|(cc, _)| *cc) {
-            segments[last_cc_idx + 1..].iter().map(|(_, t)| *t).sum()
-        } else {
-            0
-        }
-    } else if segments.is_empty() {
-        (raw_body.len() as u64) / 4
-    } else {
-        segments.iter().map(|(_, t)| *t).sum()
-    };
-    let is_large_cold = !has_cc && threshold > 0 && uncached >= threshold;
-    (is_large_cold, Some(uncached))
+    if full == 0 {
+        return fallback;
+    }
+    AnthropicPromptRisk {
+        full,
+        initial: full - prefix,
+        threshold,
+    }
 }
 
 /// Request-scoped model family classifier (#70 B2 fix):
@@ -3411,6 +3597,311 @@ enum UnifiedAttemptFailureAction {
     ReturnImmediate(RenderedClientResponse),
 }
 
+fn selection_notes(acquired: &scheduler_proto::AcquireResponse, probe: bool) -> Option<String> {
+    let affinity = &acquired.explain.affinity;
+    let mut notes: Vec<_> = affinity
+        .notes
+        .iter()
+        .map(|n| serde_json::json!(n))
+        .collect();
+    if let Some(prior) = &acquired.prior_node_key
+        && !prior.is_empty()
+        && prior.as_str() != acquired.selected_node.node_key.as_str()
+        && !affinity
+            .notes
+            .iter()
+            .any(|n| n.node.as_str() == prior.as_str())
+    {
+        notes.push(serde_json::json!({"why": "session_moved", "node": prior}));
+    }
+    for note in &mut notes {
+        if let Some(hit) = acquired
+            .explain
+            .excluded
+            .iter()
+            .find(|e| note["node"].as_str() == Some(e.node.as_str()))
+        {
+            note["reason"] = serde_json::json!(hit.reason);
+            if !hit.detail.is_empty() {
+                let mut remaining = 200usize;
+                let detail: String = hit
+                    .detail
+                    .chars()
+                    .take_while(|c| {
+                        let Some(rest) = remaining.checked_sub(c.len_utf16()) else {
+                            return false;
+                        };
+                        remaining = rest;
+                        true
+                    })
+                    .collect();
+                note["detail"] = Value::String(detail);
+            }
+        } else if probe && note["why"] == "session_moved" {
+            note["reason"] = Value::from("ephemeral_probe");
+        }
+    }
+    (!notes.is_empty()).then(|| Value::Array(notes).to_string())
+}
+
+#[derive(Clone, Debug, Default)]
+struct AttemptDiagnostics {
+    selection_reason: String,
+    selection_notes_json: Option<String>,
+    hop_request_id: Option<String>,
+    run_id: Option<String>,
+    turn_id: Option<String>,
+    attempt_id: Option<i64>,
+    request_id: Option<String>,
+    fallback_id: Option<String>,
+    upstream_type: Option<String>,
+    error_details: serde_json::Map<String, Value>,
+}
+
+fn correlation_id(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.encode_utf16().count() > 128
+        || id.chars().any(|c| c.is_control() || c.is_whitespace())
+        || ["sk-ant-", "sk-kin-", "sk-vm-", "AIza", "eyJ"]
+            .iter()
+            .any(|prefix| {
+                id.get(..prefix.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            })
+    {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
+impl AttemptDiagnostics {
+    fn row(&self) -> RequestAttemptRow {
+        RequestAttemptRow {
+            selection_reason: Some(if self.selection_reason.is_empty() {
+                "rust-scheduler".to_owned()
+            } else {
+                self.selection_reason.clone()
+            }),
+            selection_notes_json: self.selection_notes_json.clone(),
+            hop_request_id: self.hop_request_id.clone(),
+            provider_run_id: self.run_id.clone(),
+            provider_turn_id: self.turn_id.clone(),
+            provider_attempt_id: self.attempt_id,
+            provider_request_id: self.request_id.clone().or_else(|| self.fallback_id.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn observe_provider(&mut self, provider: &Value) {
+        let id = |key: &str| {
+            provider
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(correlation_id)
+        };
+        let number = |key: &str| {
+            provider
+                .get(key)
+                .and_then(Value::as_i64)
+                .filter(|n| (0..=9_007_199_254_740_991).contains(n))
+        };
+        if let Some(run) = id("run_id") {
+            self.run_id = Some(run);
+        }
+        if let Some(turn) = id("turn_id").or_else(|| number("turn_id").map(|n| n.to_string())) {
+            self.turn_id = Some(turn);
+        }
+        if let Some(attempt) = number("attempt_id") {
+            self.attempt_id = Some(attempt);
+        }
+        if let Some(request) = id("request_id") {
+            self.request_id = Some(request);
+        }
+    }
+
+    fn observe_headers(&mut self, headers: &HeaderMap) {
+        self.fallback_id = headers
+            .get("request-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(correlation_id);
+        if let Some(raw) = headers
+            .get("x-kin-provider-result")
+            .filter(|v| v.len() <= 16 * 1024)
+            && let Ok(provider) = serde_json::from_slice::<Value>(raw.as_bytes())
+        {
+            self.observe_provider(&provider);
+        }
+    }
+
+    fn observe_body(&mut self, body: &Value) {
+        if let Some(error) = body.get("error") {
+            self.upstream_type = error
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(correlation_id);
+            if let Some(code) = error
+                .get("upstream_code")
+                .or_else(|| error.get("code"))
+                .and_then(Value::as_str)
+                .and_then(correlation_id)
+            {
+                self.error_details
+                    .insert("upstream_code".into(), Value::String(code));
+            }
+            if let Some(details) = error.get("details").and_then(Value::as_object) {
+                for &key in PARTIAL_CONTINUATION_DETAIL_KEYS.iter().chain(&[
+                    "reason",
+                    "retryable",
+                    "source",
+                    "root_cause",
+                    "sub_category",
+                ]) {
+                    if let Some(v) = details.get(key) {
+                        match v {
+                            Value::Number(_) | Value::Bool(_) => {
+                                self.error_details.insert(key.to_owned(), v.clone());
+                            }
+                            Value::String(s) if s.len() <= 256 => {
+                                self.error_details.insert(key.to_owned(), v.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(provider) = body
+            .get("provider_result")
+            .or_else(|| body.get("providerResult"))
+            .or_else(|| body.get("_kin_provider_result"))
+        {
+            self.observe_provider(provider);
+        }
+        if let Some(id) = [body.pointer("/error/request_id"), body.get("request_id")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(correlation_id)
+        {
+            self.fallback_id = Some(id);
+        }
+    }
+
+    fn failure_details(&self, status: u16, code: &str, ty: Option<&str>) -> String {
+        let mut details = self.error_details.clone();
+        details.insert("upstream_status".into(), Value::from(status));
+        if let Some(ty) = ty {
+            details.insert("upstream_type".into(), Value::from(ty));
+        }
+        if status == 410
+            || (status == 409
+                && matches!(
+                    ty,
+                    Some(
+                        "partial_provider_output_nonretryable"
+                            | "refused_continuation_conflict"
+                            | "tool_continuation_account_changed"
+                    )
+                ))
+        {
+            details.insert("retryable".into(), Value::Bool(false));
+        }
+        if status == 429 || status == 529 {
+            details.remove("retryable");
+        }
+        if status == 503 {
+            let category = ["sub_category", "upstream_code", "reason"]
+                .iter()
+                .filter_map(|k| details.get(*k).and_then(Value::as_str))
+                .chain(ty)
+                .chain([code])
+                .find(|v| {
+                    !matches!(
+                        *v,
+                        "upstream_503" | "overloaded_error" | "api_error" | "service_unavailable"
+                    )
+                })
+                .unwrap_or("service_unavailable")
+                .to_owned();
+            let source = match category.as_str() {
+                "runtime_queue_full" | "runtime_queue_timeout" => Some("local_kernel_queue"),
+                "slot_busy" | "worker_process_exit" => Some("local_slot_worker"),
+                "scheduler_unavailable" => Some("local_scheduler"),
+                "kernel_unavailable"
+                | "wrap_connection_error"
+                | "slot_oauth_unavailable"
+                | "cluster_slot_reconnecting" => Some("local_slot_transport"),
+                _ => None,
+            };
+            if let Some(source) = source {
+                details.entry("source").or_insert(Value::from(source));
+            }
+            details.insert("sub_category".into(), Value::String(category));
+        }
+        Value::Object(details).to_string()
+    }
+
+    fn observe_frame(&mut self, name: Option<&str>, data: &str) {
+        if matches!(
+            name,
+            Some("kin_provider_result" | "error" | "response_headers")
+        ) && let Ok(body) = serde_json::from_str::<Value>(data)
+        {
+            if name == Some("kin_provider_result") {
+                self.observe_provider(&body);
+            }
+            if let Some(headers) = body.get("headers") {
+                if let Some(id) = headers
+                    .get("request-id")
+                    .and_then(Value::as_str)
+                    .and_then(correlation_id)
+                {
+                    self.fallback_id = Some(id);
+                }
+                if let Some(raw) = headers.get("x-kin-provider-result").and_then(Value::as_str)
+                    && let Ok(provider) = serde_json::from_str::<Value>(raw)
+                {
+                    self.observe_provider(&provider);
+                }
+            }
+            self.observe_body(&body);
+        }
+    }
+}
+
+// Raw passthrough owns its decoder. Bound the diagnostic copy and resume at the
+// next frame separator even if a content block spans many transport chunks.
+#[derive(Default)]
+struct RawAttemptTelemetry {
+    frame: Vec<u8>,
+    oversized: bool,
+    line_has_data: bool,
+}
+
+impl RawAttemptTelemetry {
+    fn observe(&mut self, chunk: &[u8], diagnostics: &mut AttemptDiagnostics) {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            self.oversized |= self.frame.len() + part.len() > 16 * 1024;
+            if !self.oversized {
+                self.frame.extend_from_slice(part);
+            }
+            self.line_has_data |= !matches!(part, b"\n" | b"\r" | b"\r\n");
+            if !part.ends_with(b"\n") || std::mem::take(&mut self.line_has_data) {
+                continue;
+            }
+            if !self.oversized && self.frame.starts_with(b"event:") {
+                let mut framer = SseEventFramer::default();
+                for (name, data) in framer.push_bytes(&self.frame) {
+                    diagnostics.observe_frame(name.as_deref(), &data);
+                }
+            }
+            self.frame.clear();
+            self.oversized = false;
+        }
+    }
+}
+
 struct UnifiedAttemptLogCtx<'a> {
     log_sink: &'a Arc<dyn LogSink>,
     log_enabled: bool,
@@ -3418,7 +3909,7 @@ struct UnifiedAttemptLogCtx<'a> {
     vm_id: &'a str,
     account_id: &'a str,
     model: &'a str,
-    selection_reason: Option<&'a str>,
+    diagnostics: AttemptDiagnostics,
     hop_started_ms: u64,
     now_ms: u64,
     queue_wait_ms: Option<i64>,
@@ -3445,13 +3936,22 @@ fn emit_unified_pre_commit_attempt(
         UnifiedAttemptFailureAction::SwitchToNextNode => ("switch", "switch"),
         UnifiedAttemptFailureAction::ReturnImmediate(_) => ("stop", "failed"),
     };
+    let status = ctx
+        .upstream_status
+        .map(|s| s as u16)
+        .unwrap_or(pending.canonical.status);
+    let ty = ctx
+        .diagnostics
+        .upstream_type
+        .as_deref()
+        .or(ctx.upstream_type.as_deref())
+        .unwrap_or(pending.canonical.code.as_str());
     let row = RequestAttemptRow {
         request_id: ctx.request_id.to_owned(),
         attempt_no: attempt_no.max(1),
         vm_id: Some(ctx.vm_id.to_owned()),
         account_id: Some(ctx.account_id.to_owned()),
         model: Some(ctx.model.to_owned()),
-        selection_reason: ctx.selection_reason.map(str::to_owned),
         started_at: Some(crate::error::format_utc_rfc3339_ms(ctx.hop_started_ms)),
         completed_at: Some(crate::error::format_utc_rfc3339_ms(ctx.now_ms)),
         upstream_status: ctx
@@ -3465,8 +3965,13 @@ fn emit_unified_pre_commit_attempt(
         queue_wait_ms: ctx.queue_wait_ms,
         scheduling_ms: ctx.scheduling_ms,
         error_code: Some(pending.canonical.code.to_string()),
-        upstream_type: ctx.upstream_type.clone(),
-        ..RequestAttemptRow::default()
+        upstream_type: Some(ty.to_owned()),
+        error_details_json: Some(ctx.diagnostics.failure_details(
+            status,
+            &pending.canonical.code,
+            Some(ty),
+        )),
+        ..ctx.diagnostics.row()
     };
     codex_overload::enqueue_attempt(
         ctx.log_sink.as_ref(),
@@ -5049,11 +5554,18 @@ fn make_pool_custom_directive(text: &str) -> SystemDirective {
     }
 }
 
-/// Propagate `acp_policy` and `acp_admission_v1` / `target_protocol_capabilities` from
-/// `routing.json` into `AttemptDraft.passthrough().extra_fields` for `GeminiCrag` / WAF.
+/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` /
+/// `target_protocol_capabilities` into `AttemptDraft.passthrough().extra_fields` for
+/// `GeminiCrag` / WAF.
+///
+/// Precedence per flag: explicit `routing.json` value (including an explicit `false`) wins,
+/// otherwise the capability auto-negotiated from the target worker (`/infer-target` or worker
+/// `/internal/health`) applies, otherwise nothing is inserted (so `custom_agent_profile` is
+/// never emitted for workers that did not declare `acp_custom_agent_v1`).
 fn populate_acp_extra_fields(
     routing_raw: &Value,
     target_channel: TargetChannel,
+    worker_caps: Option<crate::craggemini_client::WorkerAcpCapabilities>,
     extra: &mut BTreeMap<String, Value>,
 ) {
     let gemini_obj = routing_raw.get("gemini");
@@ -5123,7 +5635,8 @@ fn populate_acp_extra_fields(
                 })
                 .and_then(Value::as_bool)
         })
-        .or_else(|| cap_list_has_acp.then_some(true));
+        .or_else(|| cap_list_has_acp.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.acp_admission_v1));
 
     let cap_list_has_custom_agent = routing_raw
         .get("capabilities")
@@ -5169,7 +5682,8 @@ fn populate_acp_extra_fields(
                 })
                 .and_then(Value::as_bool)
         })
-        .or_else(|| cap_list_has_custom_agent.then_some(true));
+        .or_else(|| cap_list_has_custom_agent.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.acp_custom_agent_v1));
 
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
@@ -5188,6 +5702,33 @@ fn populate_acp_extra_fields(
             Value::Object(caps),
         );
     }
+}
+
+/// Whether this `GeminiCrag` attempt resolves to `system_prompt_mode=zero`, using the same
+/// precedence as `GeminiNativeBuilder` / WAF (slot preset, pool override, routing preset).
+fn gemini_attempt_is_zero_mode(
+    slot_ctx: &SlotContext,
+    draft: &AttemptDraft,
+    gemini_cfg: &GeminiWafConfig,
+) -> bool {
+    let is_zero = |p: &str| normalize_frozen_gemini_preset(Some(p)) == "zero";
+    if let Some(preset) = slot_ctx
+        .persona_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_zero(preset);
+    }
+    let extra = &draft.passthrough().extra_fields;
+    if extra
+        .get("pool_prompt_mode")
+        .and_then(Value::as_str)
+        .is_some_and(is_zero)
+    {
+        return true;
+    }
+    gemini_cfg.persona_preset.as_deref().is_some_and(is_zero)
 }
 
 fn apply_pool_prompt_policy_to_draft(
@@ -5481,8 +6022,21 @@ fn run_sanitizer_with_prefix_cache(
                     )
                 })
                 .unwrap_or_default();
+            // Auto-negotiated worker capabilities live on the draft (not `gemini_cfg`) and change
+            // WAF output (host-tag deconfliction / custom agent), so they must key the policy digest.
             let pol_digest = serde_json::to_value(gemini_cfg)
-                .map(|v| compute_policy_digest(&v))
+                .map(|mut v| {
+                    if let (Some(obj), Some(caps)) = (
+                        v.as_object_mut(),
+                        draft
+                            .passthrough()
+                            .extra_fields
+                            .get("target_protocol_capabilities"),
+                    ) {
+                        obj.insert("__target_protocol_capabilities".to_owned(), caps.clone());
+                    }
+                    compute_policy_digest(&v)
+                })
                 .unwrap_or_default();
             Some((ch, "gemini", scoped_key, pol_digest))
         }
@@ -5837,7 +6391,7 @@ impl Drop for ClientCancelDropGuard {
 struct CommittedCancelAttempt<'a> {
     attempt_no: i32,
     started_ms: u64,
-    selection_reason: Option<&'a str>,
+    diagnostics: &'a AttemptDiagnostics,
     queue_wait_ms: Option<i64>,
     scheduling_ms: Option<i64>,
 }
@@ -5939,7 +6493,7 @@ fn enqueue_client_cancelled_usage_log(
             vm_id: row.vm_id.clone(),
             account_id: row.account_id.clone(),
             model: row.model.clone(),
-            selection_reason: committed.selection_reason.map(str::to_owned),
+
             started_at: Some(crate::error::format_utc_rfc3339_ms(committed.started_ms)),
             completed_at: Some(row.created_at.clone()),
             upstream_status: Some(200),
@@ -5952,7 +6506,11 @@ fn enqueue_client_cancelled_usage_log(
             queue_wait_ms: committed.queue_wait_ms,
             scheduling_ms: committed.scheduling_ms,
             error_code: row.error_code.clone(),
-            ..RequestAttemptRow::default()
+            error_details_json: Some(
+                serde_json::json!({"downstream_committed": true, "reason": "client_cancelled"})
+                    .to_string(),
+            ),
+            ..committed.diagnostics.row()
         });
     }
     log_sink.enqueue_usage(row);
@@ -5974,7 +6532,7 @@ struct Gemini429StopLossLogCtx<'a> {
     hop_started_at: Instant,
     queue_wait_ms: Option<i64>,
     scheduling_ms: Option<i64>,
-    selection_reason: Option<&'a str>,
+    diagnostics: &'a AttemptDiagnostics,
     has_tools: bool,
     reasoning_effort: Option<&'a str>,
     outbound_session_id: Option<&'a str>,
@@ -6440,16 +6998,17 @@ impl FailoverRunner {
             &ctx,
             started_at,
         );
-        let res = self
-            .execute_unified_inner(
-                ctx,
-                started_at,
-                ingress_started_at,
-                ingress_deadline,
-                inflight_token,
-                cancel_guard.state_mut(),
-            )
-            .await;
+        // Box the large unified state machine off caller async frames so deep
+        // multi-turn callers and Axum handlers stay well within default thread stacks.
+        let res = Box::pin(self.execute_unified_inner(
+            ctx,
+            started_at,
+            ingress_started_at,
+            ingress_deadline,
+            inflight_token,
+            cancel_guard.state_mut(),
+        ))
+        .await;
         cancel_guard.disarm();
         res
     }
@@ -7532,6 +8091,10 @@ impl FailoverRunner {
             .config_snapshot()
             .get_pool(origin_pool_id.as_str())
             .map(|p| p.jev_profile);
+        let is_auto_mode_classifier = gateway_proto::inbound::is_verified_auto_mode_classifier(
+            &inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        );
         let pre_input = PreDispatchInput {
             request_id: ctx.request_id.clone(),
             protocol: CompactString::from(inbound_proto.as_str()),
@@ -7549,10 +8112,7 @@ impl FailoverRunner {
             headers: flat_hdrs,
             messages_tail_text: facts.tail_text_8kb.clone(),
             refusal_text: gateway_risk::refusal_user_text(&inbound_body_json),
-            is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
-                &inbound_body_json,
-                facts.client_origin.is_verified_official_cc(),
-            ),
+            is_auto_mode_classifier,
         };
         let zero_inject = routing_snap
             .raw
@@ -7606,7 +8166,7 @@ impl FailoverRunner {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 self.pre_dispatch()
-                    .evaluate_with_context(&pre_input, Some(&pre_body_ctx)),
+                    .evaluate_for_selection(&pre_input, &pre_body_ctx),
             )
             .await
             .ok()
@@ -7625,7 +8185,8 @@ impl FailoverRunner {
             )));
         };
 
-        let (jev_downgrade_pool_id, jev_state) = match pre_dispatch_outcome? {
+        let (decision, account_review) = pre_dispatch_outcome?;
+        let (jev_downgrade_pool_id, jev_state) = match decision {
             PreDispatchDecision::Allow => (None, None),
             PreDispatchDecision::Downgrade { pool_id, reason } => {
                 (Some(pool_id.as_pool_id().clone()), Some(reason.to_string()))
@@ -7659,6 +8220,7 @@ impl FailoverRunner {
                     &code,
                     &message,
                     &rendered,
+                    None,
                 );
                 return Ok(UnifiedExecutionOutcome::Immediate(rendered));
             }
@@ -7828,12 +8390,9 @@ impl FailoverRunner {
 
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
-        let (anthropic_is_large_cold, anthropic_uncached_tokens) =
-            if model_family == ModelFamily::Claude && !is_anthropic_count_tokens {
-                estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw)
-            } else {
-                (false, None)
-            };
+        let anthropic_prompt_risk = (model_family == ModelFamily::Claude
+            && !is_anthropic_count_tokens)
+            .then(|| estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw));
         let gemini_quota_group = if model_family == ModelFamily::Gemini {
             quota_group_for_model(facts.requested_model.as_str())
         } else {
@@ -8021,6 +8580,9 @@ impl FailoverRunner {
             } else {
                 Vec::new()
             };
+            let (anthropic_is_large_cold, anthropic_uncached_tokens) = anthropic_prompt_risk
+                .map(|risk| risk.for_attempt(attempt_no))
+                .unwrap_or((false, None));
             AcquireRequest {
                 request_id: scheduler_request_id.clone(),
                 attempt_no,
@@ -8349,15 +8911,84 @@ impl FailoverRunner {
                 .as_ref()
                 .and_then(|v| v.account_id.clone())
                 .unwrap_or_else(|| node.node_id.clone());
-            let attempt_selection_reason = Some(format!("{:?}", acquired.explain.affinity.why));
+            let selection = AttemptDiagnostics {
+                selection_reason: acquired
+                    .explain
+                    .affinity
+                    .why
+                    .as_ref()
+                    .and_then(|w| serde_json::to_value(w).ok())
+                    .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                    .unwrap_or_else(|| "rust-scheduler".to_owned()),
+                selection_notes_json: selection_notes(&acquired, is_ephemeral_probe),
+                ..Default::default()
+            };
             let attempt_queue_wait_ms = Some(acquired.session_gate_wait_ms as i64);
-            let attempt_scheduling_ms = Some((acquired.explain.decide_us / 1000) as i64);
+            let attempt_scheduling_ms =
+                Some((acquired.explain.decide_us.saturating_add(500) / 1000) as i64);
             let logged_vm_id = canonical_logged_vm_id(target_channel, node.node_id.as_str());
             let logged_usage_account_id = canonical_logged_usage_account_id(
                 target_channel,
                 node.node_id.as_str(),
                 account_id.as_str(),
             );
+            if let (Some(review), Some(vm)) = (&account_review, &vm_rec) {
+                let result = tokio::time::timeout_at(
+                    deadline.into(),
+                    review.blocked(
+                        &vm.vm_id,
+                        node.node_type == NodeType::CodexVm,
+                        vm.plan_tier.as_deref(),
+                    ),
+                )
+                .await;
+                if !matches!(result, Ok(None)) {
+                    if let Some((guard, _)) = active_lease.take() {
+                        guard.release_aborted(Some("account_review".into()));
+                    }
+                    let block = result.ok().flatten();
+                    let err = match &block {
+                        Some(b) => CanonicalStreamError {
+                            code: b.code.clone(),
+                            message: b.message.clone(),
+                            status: b.status,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        },
+                        None => CanonicalStreamError {
+                            code: CompactString::const_new("gateway_timeout"),
+                            message: "account review exceeded pre-commit deadline".to_owned(),
+                            status: 504,
+                            retryable: true,
+                            is_context_length_exceeded: false,
+                        },
+                    };
+                    let mut rendered = write_error_as(inbound_proto, &err);
+                    if err.code == "refusal_guard" {
+                        rendered = with_no_retry_header(rendered);
+                    }
+                    self.record_pre_dispatch_block_log(
+                        &ctx,
+                        &facts,
+                        log_cfg,
+                        effective_pre_session_id.as_deref(),
+                        effective_device_id.as_deref(),
+                        gemini_ban_session_id.as_deref(),
+                        started_at,
+                        &inbound_body_json,
+                        &err.code,
+                        &err.message,
+                        &rendered,
+                        Some((
+                            &logged_vm_id,
+                            &account_id,
+                            total_hops as i32,
+                            block.as_ref(),
+                        )),
+                    );
+                    return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+                }
+            }
             inflight_guard.update_phase(|m| {
                 m.phase = if attempt_idx > 1 {
                     CompactString::const_new("retrying")
@@ -8625,7 +9256,9 @@ impl FailoverRunner {
                         m.attempt_count = total_hops as u32;
                     });
                 }
-                let make_attempt_log = |upstream_status: Option<i32>,
+                let mut diagnostics = selection.clone();
+                let make_attempt_log = |diagnostics: &AttemptDiagnostics,
+                                        upstream_status: Option<i32>,
                                         upstream_type: Option<String>,
                                         error_scope: &'static str,
                                         upstream_body: Option<String>|
@@ -8637,7 +9270,7 @@ impl FailoverRunner {
                         vm_id: node.node_id.as_str(),
                         account_id: account_id.as_str(),
                         model: facts.requested_model.as_str(),
-                        selection_reason: attempt_selection_reason.as_deref(),
+                        diagnostics: diagnostics.clone(),
                         hop_started_ms,
                         now_ms: self.engine().now_ms(),
                         queue_wait_ms: attempt_queue_wait_ms,
@@ -8718,7 +9351,8 @@ impl FailoverRunner {
                                 auth_dead: false,
                                 auth_dead_reason: None,
                             };
-                            let attempt_log = make_attempt_log(Some(503), None, "upstream", None);
+                            let attempt_log =
+                                make_attempt_log(&diagnostics, Some(503), None, "upstream", None);
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -8814,7 +9448,7 @@ impl FailoverRunner {
                     } else {
                         extra.remove("is_ephemeral_probe");
                     }
-                    populate_acp_extra_fields(&routing_snap.raw, target_channel, extra);
+                    populate_acp_extra_fields(&routing_snap.raw, target_channel, None, extra);
                 }
 
                 let is_api_non_anthropic = matches!(
@@ -8934,6 +9568,57 @@ impl FailoverRunner {
                         .filter(|s| !s.is_empty())
                         .or(effective_pre_session_id.as_deref())
                 };
+                if target_channel == TargetChannel::GeminiCrag && !is_ephemeral_probe {
+                    let freeze_session_key = prefix_session_seed.map(|seed| {
+                        format!(
+                            "{}:{}:{}:{}",
+                            ctx.api_key.id,
+                            origin_pool_id,
+                            slot_ctx.reset_generation,
+                            seed.trim()
+                        )
+                    });
+                    let freeze_conv_id = attempt_continuation_binding
+                        .as_ref()
+                        .map(|b| b.conversation_id.as_str());
+                    if freeze_session_key.is_some() || freeze_conv_id.is_some() {
+                        let frozen = self.gemini_session_presets().resolve_or_freeze(
+                            freeze_session_key.as_deref(),
+                            freeze_conv_id,
+                            slot_ctx.persona_preset.as_deref(),
+                        );
+                        slot_ctx.persona_preset = Some(frozen);
+                    }
+                }
+                // Automatic ACP capability negotiation for zero-mode attempts: ask the target
+                // CRAGGemini worker (`/infer-target` capabilities or TTL-cached worker
+                // `/internal/health`) BEFORE the WAF classifies `custom_agent_profile` and the
+                // builder emits the envelope. Explicit `routing.json` flags keep precedence.
+                if target_channel == TargetChannel::GeminiCrag
+                    && gemini_attempt_is_zero_mode(&slot_ctx, &draft, &gemini_waf_cfg)
+                {
+                    let caps_path = if slot_ctx.account_id.is_empty() {
+                        "/internal/v1/messages".to_owned()
+                    } else {
+                        format!("/internal/v1/accounts/{}/messages", slot_ctx.account_id)
+                    };
+                    let worker_caps = self
+                        .gemini_client()
+                        .resolve_target_capabilities(
+                            vm_rec.as_deref(),
+                            &caps_path,
+                            facts.requested_model.as_str(),
+                        )
+                        .await;
+                    if worker_caps.is_some() {
+                        populate_acp_extra_fields(
+                            &routing_snap.raw,
+                            target_channel,
+                            worker_caps,
+                            &mut draft.passthrough_mut().extra_fields,
+                        );
+                    }
+                }
                 if target_channel == TargetChannel::GeminiCrag
                     && !turn_binding.is_some_and(|entry| entry.api_key)
                     && !gemini_waf_cfg.waf_enabled
@@ -9055,6 +9740,7 @@ impl FailoverRunner {
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     self.dispatch_built_attempt_with_sub_key(
+                        &mut diagnostics.hop_request_id,
                         &ctx,
                         &draft,
                         &slot_ctx,
@@ -9145,6 +9831,7 @@ impl FailoverRunner {
                                     auth_dead_reason: None,
                                 };
                                 let attempt_log = make_attempt_log(
+                                    &diagnostics,
                                     Some(http_status as i32),
                                     None,
                                     "upstream",
@@ -9316,7 +10003,6 @@ impl FailoverRunner {
                                     vm_id: Some(node.node_id.to_string()),
                                     account_id: Some(slot_ctx.account_id.to_string()),
                                     model: Some(facts.requested_model.clone()),
-                                    selection_reason: attempt_selection_reason.clone(),
                                     started_at: Some(crate::error::format_utc_rfc3339_ms(
                                         hop_started_ms,
                                     )),
@@ -9330,7 +10016,13 @@ impl FailoverRunner {
                                     queue_wait_ms: attempt_queue_wait_ms,
                                     scheduling_ms: attempt_scheduling_ms,
                                     error_code: Some(code.to_string()),
-                                    ..RequestAttemptRow::default()
+                                    upstream_type: Some(code.to_string()),
+                                    error_details_json: Some(diagnostics.failure_details(
+                                        rendered_err.status.as_u16(),
+                                        code.as_str(),
+                                        None,
+                                    )),
+                                    ..diagnostics.row()
                                 });
                                 self.log_sink().enqueue_usage(blocked_row);
                             }
@@ -9417,7 +10109,8 @@ impl FailoverRunner {
                                 auth_dead: false,
                                 auth_dead_reason: None,
                             };
-                            let attempt_log = make_attempt_log(None, None, "transport", None);
+                            let attempt_log =
+                                make_attempt_log(&diagnostics, None, None, "transport", None);
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -9479,6 +10172,7 @@ impl FailoverRunner {
                     };
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
+                diagnostics.observe_headers(&up_headers);
                 let attempt_reasoning_effort = attempt_meta.actual_reasoning_effort;
                 let attempt_has_tools = attempt_meta.has_tools;
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
@@ -9503,7 +10197,7 @@ impl FailoverRunner {
                             hop_started_at,
                             queue_wait_ms: attempt_queue_wait_ms,
                             scheduling_ms: attempt_scheduling_ms,
-                            selection_reason: attempt_selection_reason.as_deref(),
+                            diagnostics: &diagnostics,
                             has_tools: attempt_has_tools,
                             reasoning_effort: attempt_reasoning_effort.as_deref(),
                             outbound_session_id: attempt_outbound_session_id.as_deref(),
@@ -9636,6 +10330,9 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(resp));
                         }
                     };
+                    if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
+                        diagnostics.observe_body(&body);
+                    }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
                     let _ = apply_upstream_response_telemetry(
                         self.engine(),
@@ -10081,6 +10778,7 @@ impl FailoverRunner {
                         && up_status == StatusCode::TOO_MANY_REQUESTS)
                         .then(|| {
                             gemini_429_flavour_details_json(
+                                &mut diagnostics.error_details,
                                 up_status.as_u16(),
                                 Some(class.reason.as_str()),
                                 &err_text,
@@ -10120,6 +10818,7 @@ impl FailoverRunner {
                         && !canonical.retryable
                         && !skip_gap_refusal
                         && !skip_count_tokens_ban
+                        && !is_auto_mode_classifier
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
                             &ctx.api_key,
@@ -10150,6 +10849,7 @@ impl FailoverRunner {
                                 Some(canonical.code.to_string()),
                                 err_text.clone(),
                                 None,
+                                is_auto_mode_classifier,
                                 deadline,
                                 inflight_token.clone(),
                             )
@@ -10161,6 +10861,9 @@ impl FailoverRunner {
                             None,
                         ) {
                             if verdict.is_policy_refusal && self.pre_dispatch().has_vm2_engine() {
+                                let allow_device_ban = verdict.reason
+                                    != "upstream:reasoning_extraction"
+                                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
                                 self.remember_vm2_upstream_refusal_bounded(
                                     inbound_body_json.clone(),
                                     flatten_headers_lowercase(&ctx.headers),
@@ -10169,7 +10872,8 @@ impl FailoverRunner {
                                     Some(canonical.code.to_string()),
                                     err_text.clone(),
                                     None,
-                                    ctx.api_key.trusts_inbound_device_id(),
+                                    ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
+                                    is_auto_mode_classifier,
                                     deadline,
                                     inflight_token.clone(),
                                 )
@@ -10227,6 +10931,7 @@ impl FailoverRunner {
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
                     let mut attempt_log = make_attempt_log(
+                        &diagnostics,
                         Some(up_status.as_u16() as i32),
                         extract_upstream_error_type(&err_text),
                         if class.retryable {
@@ -10476,13 +11181,19 @@ impl FailoverRunner {
                             )
                             .await
                             {
-                                Ok(Ok(bytes)) => finalize_native_anthropic_json(
-                                    &bytes,
-                                    Some(slot_ctx.account_id.as_str()),
-                                    effective_tool_id_seed.as_deref(),
-                                    (!tool_id_restore.is_empty()).then_some(&tool_id_restore),
-                                    (!tool_name_restore.is_empty()).then_some(&tool_name_restore),
-                                ),
+                                Ok(Ok(bytes)) => {
+                                    if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+                                        diagnostics.observe_body(&body);
+                                    }
+                                    finalize_native_anthropic_json(
+                                        &bytes,
+                                        Some(slot_ctx.account_id.as_str()),
+                                        effective_tool_id_seed.as_deref(),
+                                        (!tool_id_restore.is_empty()).then_some(&tool_id_restore),
+                                        (!tool_name_restore.is_empty())
+                                            .then_some(&tool_name_restore),
+                                    )
+                                }
                                 Ok(Err(e)) => Err(CanonicalStreamError {
                                     code: CompactString::const_new("upstream_stream_error"),
                                     message: e.to_string(),
@@ -10520,6 +11231,9 @@ impl FailoverRunner {
                                         }
                                         let batch = framer.push_bytes(&chunk);
                                         collection.observe_sse(&batch);
+                                        for (name, data) in &batch {
+                                            diagnostics.observe_frame(name.as_deref(), data);
+                                        }
                                         frames.extend(batch);
                                     }
                                     Ok(Some(Err(e))) => {
@@ -10588,7 +11302,9 @@ impl FailoverRunner {
                                         );
                                     }
                                 }
-                                if native.stop_reason == FlatStopReason::Refusal {
+                                if native.stop_reason == FlatStopReason::Refusal
+                                    && !is_auto_mode_classifier
+                                {
                                     let risk_principal = RiskPrincipal::for_api_key(
                                         &ctx.api_key,
                                         resolve_risk_session_id(
@@ -10607,7 +11323,7 @@ impl FailoverRunner {
                                         } else {
                                             "refusal"
                                         };
-                                    let _ = self
+                                    let recorded_ban = self
                                         .record_upstream_refusal_bounded(
                                             risk_principal,
                                             ctx.request_id.to_string(),
@@ -10615,11 +11331,17 @@ impl FailoverRunner {
                                             None,
                                             String::new(),
                                             Some(refusal_marker),
+                                            is_auto_mode_classifier,
                                             deadline,
                                             inflight_token.clone(),
                                         )
                                         .await;
                                     if self.pre_dispatch().has_vm2_engine() {
+                                        let allow_device_ban = refusal_marker
+                                            != "refusal:reasoning_extraction"
+                                            || recorded_ban
+                                                .as_ref()
+                                                .is_some_and(|b| b.scope == "device");
                                         self.remember_vm2_upstream_refusal_bounded(
                                             inbound_body_json.clone(),
                                             flatten_headers_lowercase(&ctx.headers),
@@ -10628,7 +11350,9 @@ impl FailoverRunner {
                                             None,
                                             String::new(),
                                             Some(refusal_marker),
-                                            ctx.api_key.trusts_inbound_device_id(),
+                                            ctx.api_key.trusts_inbound_device_id()
+                                                && allow_device_ban,
+                                            is_auto_mode_classifier,
                                             deadline,
                                             inflight_token.clone(),
                                         )
@@ -10739,7 +11463,7 @@ impl FailoverRunner {
                                         has_tools: attempt_has_tools,
                                         attempt_count: attempt_idx as i32,
                                         attempt_no: total_hops as i32,
-                                        selection_reason: attempt_selection_reason.clone(),
+                                        diagnostics: diagnostics.clone(),
                                         attempt_started_ms: Some(hop_started_ms),
                                         queue_wait_ms: attempt_queue_wait_ms,
                                         scheduling_ms: attempt_scheduling_ms,
@@ -10769,6 +11493,7 @@ impl FailoverRunner {
                                     &pending,
                                 );
                                 let attempt_log = make_attempt_log(
+                                    &diagnostics,
                                     Some(up_status.as_u16() as i32),
                                     None,
                                     "stream",
@@ -10829,6 +11554,7 @@ impl FailoverRunner {
                     }
 
                     let collected_res = collect_full_response_from_upstream(
+                        &mut diagnostics,
                         &mut up_stream,
                         &mut decoder,
                         upstream_is_sse,
@@ -10923,7 +11649,9 @@ impl FailoverRunner {
                                 );
                             }
 
-                            if collected.stop_reason == FlatStopReason::Refusal {
+                            if collected.stop_reason == FlatStopReason::Refusal
+                                && !is_auto_mode_classifier
+                            {
                                 let risk_principal = RiskPrincipal::for_api_key(
                                     &ctx.api_key,
                                     resolve_risk_session_id(
@@ -10944,7 +11672,7 @@ impl FailoverRunner {
                                     } else {
                                         "refusal"
                                     };
-                                let _ = self
+                                let recorded_ban = self
                                     .record_upstream_refusal_bounded(
                                         risk_principal,
                                         ctx.request_id.to_string(),
@@ -10952,11 +11680,17 @@ impl FailoverRunner {
                                         None,
                                         String::new(),
                                         Some(refusal_marker),
+                                        is_auto_mode_classifier,
                                         deadline,
                                         inflight_token.clone(),
                                     )
                                     .await;
                                 if self.pre_dispatch().has_vm2_engine() {
+                                    let allow_device_ban = refusal_marker
+                                        != "refusal:reasoning_extraction"
+                                        || recorded_ban
+                                            .as_ref()
+                                            .is_some_and(|b| b.scope == "device");
                                     self.remember_vm2_upstream_refusal_bounded(
                                         inbound_body_json.clone(),
                                         flatten_headers_lowercase(&ctx.headers),
@@ -10965,7 +11699,8 @@ impl FailoverRunner {
                                         None,
                                         String::new(),
                                         Some(refusal_marker),
-                                        ctx.api_key.trusts_inbound_device_id(),
+                                        ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
+                                        is_auto_mode_classifier,
                                         deadline,
                                         inflight_token.clone(),
                                     )
@@ -11026,6 +11761,18 @@ impl FailoverRunner {
                                 .and_then(|m| m.conversation_id.as_deref())
                                 .and_then(|s| session_id_for_log(Some(s)))
                                 .or_else(|| attempt_outbound_session_id.clone());
+                            if target_channel == TargetChannel::GeminiCrag
+                                && !is_ephemeral_probe
+                                && !is_gemini_compact
+                            {
+                                if let Some(cid) = effective_outbound_session_id
+                                    .as_deref()
+                                    .filter(|s| is_valid_gemini_conversation_id(s))
+                                {
+                                    self.gemini_session_presets()
+                                        .remember_conv_id(cid, slot_ctx.persona_preset.as_deref());
+                                }
+                            }
                             let gemini_log_action = finalize_gemini_tool_continuation(
                                 self.gemini_tool_continuations(),
                                 target_channel,
@@ -11083,7 +11830,7 @@ impl FailoverRunner {
                                             has_tools: attempt_has_tools,
                                             attempt_count: attempt_idx as i32,
                                             attempt_no: total_hops as i32,
-                                            selection_reason: attempt_selection_reason.clone(),
+                                            diagnostics: diagnostics.clone(),
                                             attempt_started_ms: Some(hop_started_ms),
                                             queue_wait_ms: attempt_queue_wait_ms,
                                             scheduling_ms: attempt_scheduling_ms,
@@ -11239,6 +11986,7 @@ impl FailoverRunner {
                                 && err.status == 429)
                                 .then(|| {
                                     gemini_429_flavour_details_json(
+                                        &mut diagnostics.error_details,
                                         err.status,
                                         Some(err.code.as_str()),
                                         decoder
@@ -11272,6 +12020,7 @@ impl FailoverRunner {
                                 &pending,
                             );
                             let mut attempt_log = make_attempt_log(
+                                &diagnostics,
                                 Some(up_status.as_u16() as i32),
                                 None,
                                 "stream",
@@ -11447,6 +12196,7 @@ impl FailoverRunner {
                             body_tx,
                         );
                         let mut processor_opt = Some(processor);
+                        let mut telemetry = RawAttemptTelemetry::default();
 
                         let mut pre_commit_err: Option<UpstreamStreamError> = None;
                         let mut pre_commit_sse_err: Option<PreCommitSseError> = None;
@@ -11478,6 +12228,7 @@ impl FailoverRunner {
                                     // Each line can complete at most one raw SSE frame. Return
                                     // as soon as one is queued: the receiver cannot drain this
                                     // bounded channel until the response has been returned.
+                                    telemetry.observe(&chunk, &mut diagnostics);
                                     let mut consumed = 0;
                                     for line in chunk.split_inclusive(|byte| *byte == b'\n') {
                                         let proc_ref = processor_opt
@@ -11683,6 +12434,7 @@ impl FailoverRunner {
                                 &pending,
                             );
                             let attempt_log = make_attempt_log(
+                                &diagnostics,
                                 Some(pending.canonical.status as i32),
                                 None,
                                 "stream",
@@ -11766,6 +12518,7 @@ impl FailoverRunner {
                                 auth_dead_reason: None,
                             };
                             let attempt_log = make_attempt_log(
+                                &diagnostics,
                                 Some(up_status.as_u16() as i32),
                                 None,
                                 "stream",
@@ -11887,7 +12640,7 @@ impl FailoverRunner {
                         let reasoning_effort_clone = attempt_reasoning_effort.clone();
                         let attempt_count_val = attempt_idx as i32;
                         let attempt_no_val = total_hops as i32;
-                        let selection_reason_clone = attempt_selection_reason.clone();
+                        let mut stream_diagnostics = diagnostics;
                         let attempt_started_ms_val = hop_started_ms;
                         let queue_wait_ms_val = attempt_queue_wait_ms;
                         let scheduling_ms_val = attempt_scheduling_ms;
@@ -11936,7 +12689,7 @@ impl FailoverRunner {
                         tokio::spawn(async move {
                             let _stream_inflight = stream_inflight;
                             let mut inflight_guard = inflight_guard;
-                            let emit_raw_cancelled = || {
+                            let emit_raw_cancelled = |stream_diagnostics: &AttemptDiagnostics| {
                                 enqueue_client_cancelled_usage_log(
                                     Some(log_engine.as_ref()),
                                     &log_sink,
@@ -11955,7 +12708,7 @@ impl FailoverRunner {
                                     Some(CommittedCancelAttempt {
                                         attempt_no: attempt_no_val,
                                         started_ms: attempt_started_ms_val,
-                                        selection_reason: selection_reason_clone.as_deref(),
+                                        diagnostics: stream_diagnostics,
                                         queue_wait_ms: queue_wait_ms_val,
                                         scheduling_ms: scheduling_ms_val,
                                     }),
@@ -12020,10 +12773,11 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_raw_cancelled();
+                                                emit_raw_cancelled(&stream_diagnostics);
                                                 return;
                                             }
                                             Ok(Some(Ok(chunk))) => {
+                                                telemetry.observe(&chunk, &mut stream_diagnostics);
                                                 if let Err(error) =
                                                     keepalive.push_raw(&mut processor, &chunk).await
                                                 {
@@ -12062,7 +12816,7 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_raw_cancelled();
+                                                emit_raw_cancelled(&stream_diagnostics);
                                                 return;
                                             }
                                             let exit_id = lease_guard.exit_id().map(str::to_owned);
@@ -12089,7 +12843,7 @@ impl FailoverRunner {
                                             let _ = lease_guard.release_aborted(Some(
                                                 "client_disconnected".into(),
                                             ));
-                                            emit_raw_cancelled();
+                                            emit_raw_cancelled(&stream_diagnostics);
                                             return;
                                         }
                                         Err(error) => {
@@ -12140,7 +12894,7 @@ impl FailoverRunner {
                                 apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
                             }
 
-                            if saw_refusal {
+                            if saw_refusal && !is_auto_mode_classifier {
                                 let refusal_marker = if raw_stop_details_category
                                     .as_deref()
                                     .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
@@ -12149,7 +12903,7 @@ impl FailoverRunner {
                                 } else {
                                     "refusal"
                                 };
-                                let _ = pre_dispatch
+                                let recorded_ban = pre_dispatch
                                     .record_upstream_400_refusal_or_session_ban(
                                         &risk_principal,
                                         ctx_clone.request_id.as_str(),
@@ -12158,8 +12912,15 @@ impl FailoverRunner {
                                         "",
                                         Some(refusal_marker),
                                     )
-                                    .await;
+                                    .await
+                                    .ok()
+                                    .flatten();
                                 if pre_dispatch.has_vm2_engine() {
+                                    let allow_device_ban = refusal_marker
+                                        != "refusal:reasoning_extraction"
+                                        || recorded_ban
+                                            .as_ref()
+                                            .is_some_and(|b| b.scope == "device");
                                     let refusal_body =
                                         serde_json::from_slice::<Value>(&ctx_clone.raw_body)
                                             .unwrap_or(Value::Null);
@@ -12177,7 +12938,9 @@ impl FailoverRunner {
                                                 stop_reason: Some(refusal_marker),
                                                 device_trusted: ctx_clone
                                                     .api_key
-                                                    .trusts_inbound_device_id(),
+                                                    .trusts_inbound_device_id()
+                                                    && allow_device_ban,
+                                                is_auto_mode_classifier,
                                             },
                                         )
                                         .await;
@@ -12292,7 +13055,7 @@ impl FailoverRunner {
                                     has_tools: attempt_has_tools,
                                     attempt_count: attempt_count_val,
                                     attempt_no: attempt_no_val,
-                                    selection_reason: selection_reason_clone,
+                                    diagnostics: stream_diagnostics,
                                     attempt_started_ms: Some(attempt_started_ms_val),
                                     queue_wait_ms: queue_wait_ms_val,
                                     scheduling_ms: scheduling_ms_val,
@@ -12321,6 +13084,7 @@ impl FailoverRunner {
 
                     // --- Streaming Client (`stream = true`) with `holdWriter` pre-commit guard ---
                     let hold_res = hold_until_first_stream_commit(
+                        &mut diagnostics,
                         &mut up_stream,
                         &mut decoder,
                         upstream_is_sse,
@@ -12436,6 +13200,7 @@ impl FailoverRunner {
                                     && err.status == 429)
                                     .then(|| {
                                         gemini_429_flavour_details_json(
+                                            &mut diagnostics.error_details,
                                             err.status,
                                             Some(err.code.as_str()),
                                             decoder
@@ -12473,6 +13238,7 @@ impl FailoverRunner {
                                     &pending,
                                 );
                                 let mut attempt_log = make_attempt_log(
+                                    &diagnostics,
                                     Some(up_status.as_u16() as i32),
                                     None,
                                     "stream",
@@ -12593,6 +13359,9 @@ impl FailoverRunner {
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
                     let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
+                    let gemini_preset_store = Arc::clone(self.gemini_session_presets());
+                    let stream_frozen_preset = slot_ctx.persona_preset.clone();
+                    let stream_is_ephemeral_probe = is_ephemeral_probe;
                     let stream_continuation_binding = attempt_continuation_binding;
                     let stream_continuation_call_ids = attempt_continuation_call_ids.clone();
                     let stream_has_trailing_tool_results = has_trailing_tool_results;
@@ -12627,7 +13396,7 @@ impl FailoverRunner {
                     let reasoning_effort_clone = attempt_reasoning_effort.clone();
                     let attempt_count_val = attempt_idx as i32;
                     let attempt_no_val = total_hops as i32;
-                    let selection_reason_clone = attempt_selection_reason.clone();
+                    let mut stream_diagnostics = diagnostics;
                     let attempt_started_ms_val = hop_started_ms;
                     let queue_wait_ms_val = attempt_queue_wait_ms;
                     let scheduling_ms_val = attempt_scheduling_ms;
@@ -12677,39 +13446,40 @@ impl FailoverRunner {
                         let _stream_inflight = stream_inflight;
                         let mut up_stream = Some(up_stream);
                         let mut inflight_guard = inflight_guard;
-                        let emit_conv_cancelled = |ft_ms: Option<i64>| {
-                            enqueue_client_cancelled_usage_log(
-                                Some(log_engine.as_ref()),
-                                &log_sink,
-                                observability.as_ref(),
-                                &ctx_clone,
-                                &req_model_str,
-                                Some(up_model_str.as_str()),
-                                true,
-                                log_cfg,
-                                started_at,
-                                Some(conv_logged_vm_id.as_str()),
-                                Some(acct_id_str.as_str()),
-                                Some(conv_logged_usage_account_id.as_str()),
-                                Some(target_channel_via(target_channel)),
-                                attempt_count_val,
-                                Some(CommittedCancelAttempt {
-                                    attempt_no: attempt_no_val,
-                                    started_ms: attempt_started_ms_val,
-                                    selection_reason: selection_reason_clone.as_deref(),
-                                    queue_wait_ms: queue_wait_ms_val,
-                                    scheduling_ms: scheduling_ms_val,
-                                }),
-                                Some(generic_first_byte_ms),
-                                ft_ms,
-                                session_id_for_log(client_session_clone.as_deref()),
-                                session_id_for_log(scheduler_session_clone.as_deref()),
-                                session_id_for_log(outbound_session_clone.as_deref()),
-                                reasoning_effort_clone.clone(),
-                                session_id_for_log(device_id_clone.as_deref()),
-                                attempt_has_tools,
-                            );
-                        };
+                        let emit_conv_cancelled =
+                            |stream_diagnostics: &AttemptDiagnostics, ft_ms: Option<i64>| {
+                                enqueue_client_cancelled_usage_log(
+                                    Some(log_engine.as_ref()),
+                                    &log_sink,
+                                    observability.as_ref(),
+                                    &ctx_clone,
+                                    &req_model_str,
+                                    Some(up_model_str.as_str()),
+                                    true,
+                                    log_cfg,
+                                    started_at,
+                                    Some(conv_logged_vm_id.as_str()),
+                                    Some(acct_id_str.as_str()),
+                                    Some(conv_logged_usage_account_id.as_str()),
+                                    Some(target_channel_via(target_channel)),
+                                    attempt_count_val,
+                                    Some(CommittedCancelAttempt {
+                                        attempt_no: attempt_no_val,
+                                        started_ms: attempt_started_ms_val,
+                                        diagnostics: stream_diagnostics,
+                                        queue_wait_ms: queue_wait_ms_val,
+                                        scheduling_ms: scheduling_ms_val,
+                                    }),
+                                    Some(generic_first_byte_ms),
+                                    ft_ms,
+                                    session_id_for_log(client_session_clone.as_deref()),
+                                    session_id_for_log(scheduler_session_clone.as_deref()),
+                                    session_id_for_log(outbound_session_clone.as_deref()),
+                                    reasoning_effort_clone.clone(),
+                                    session_id_for_log(device_id_clone.as_deref()),
+                                    attempt_has_tools,
+                                );
+                            };
                         let mut debug_resp_tap = log_cfg.is_debug().then(|| {
                             DebugResponseCapture::new(
                                 200,
@@ -12794,7 +13564,7 @@ impl FailoverRunner {
                                 }
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(first_token_ms);
+                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
                                 return;
                             }
                         }
@@ -12847,7 +13617,7 @@ impl FailoverRunner {
                                     }
                                     let _ = lease_guard
                                         .release_aborted(Some("client_disconnected".into()));
-                                    emit_conv_cancelled(first_token_ms);
+                                    emit_conv_cancelled(&stream_diagnostics, first_token_ms);
                                     return;
                                 };
                                 match chunk_opt {
@@ -12855,6 +13625,8 @@ impl FailoverRunner {
                                         let mut raw_evs = Vec::new();
                                         if upstream_is_sse {
                                             for (ev_name, data) in framer.push_bytes(&chunk) {
+                                                stream_diagnostics
+                                                    .observe_frame(ev_name.as_deref(), &data);
                                                 extra_billing.maybe_merge_raw_str(&data);
                                                 if decoder
                                                     .decode_chunk(
@@ -12941,7 +13713,10 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_conv_cancelled(first_token_ms);
+                                                emit_conv_cancelled(
+                                                    &stream_diagnostics,
+                                                    first_token_ms,
+                                                );
                                                 return;
                                             }
                                             keepalive.reset();
@@ -12984,13 +13759,14 @@ impl FailoverRunner {
                             {
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(first_token_ms);
+                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
                                 return;
                             }
                         } else if !truncated {
                             let mut tail_evs = Vec::new();
                             if upstream_is_sse {
                                 for (ev_name, data) in framer.finish_eof() {
+                                    stream_diagnostics.observe_frame(ev_name.as_deref(), &data);
                                     extra_billing.maybe_merge_raw_str(&data);
                                     if decoder
                                         .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
@@ -13044,7 +13820,7 @@ impl FailoverRunner {
                             {
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(first_token_ms);
+                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
                                 return;
                             }
                         }
@@ -13084,7 +13860,7 @@ impl FailoverRunner {
                             }
                         }
 
-                        if saw_refusal {
+                        if saw_refusal && !is_auto_mode_classifier {
                             let refusal_marker = if decoder
                                 .stop_details_category()
                                 .as_deref()
@@ -13098,7 +13874,7 @@ impl FailoverRunner {
                             } else {
                                 "refusal"
                             };
-                            let _ = pre_dispatch
+                            let recorded_ban = pre_dispatch
                                 .record_upstream_400_refusal_or_session_ban(
                                     &risk_principal,
                                     ctx_clone.request_id.as_str(),
@@ -13107,8 +13883,13 @@ impl FailoverRunner {
                                     "",
                                     Some(refusal_marker),
                                 )
-                                .await;
+                                .await
+                                .ok()
+                                .flatten();
                             if pre_dispatch.has_vm2_engine() {
+                                let allow_device_ban = refusal_marker
+                                    != "refusal:reasoning_extraction"
+                                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
                                 let refusal_body =
                                     serde_json::from_slice::<Value>(&ctx_clone.raw_body)
                                         .unwrap_or(Value::Null);
@@ -13124,7 +13905,9 @@ impl FailoverRunner {
                                         stop_reason: Some(refusal_marker),
                                         device_trusted: ctx_clone
                                             .api_key
-                                            .trusts_inbound_device_id(),
+                                            .trusts_inbound_device_id()
+                                            && allow_device_ban,
+                                        is_auto_mode_classifier,
                                     })
                                     .await;
                             }
@@ -13197,6 +13980,18 @@ impl FailoverRunner {
                                 &usage,
                             )
                         };
+                        if target_channel == TargetChannel::GeminiCrag
+                            && !stream_is_ephemeral_probe
+                            && !is_gemini_compact
+                        {
+                            if let Some(cid) = effective_outbound_session
+                                .as_deref()
+                                .filter(|s| is_valid_gemini_conversation_id(s))
+                            {
+                                gemini_preset_store
+                                    .remember_conv_id(cid, stream_frozen_preset.as_deref());
+                            }
+                        }
                         match gemini_log_action {
                             GeminiTurnLogAction::Normal => {
                                 record_usage_and_billing_standalone(
@@ -13231,7 +14026,7 @@ impl FailoverRunner {
                                         has_tools: attempt_has_tools,
                                         attempt_count: attempt_count_val,
                                         attempt_no: attempt_no_val,
-                                        selection_reason: selection_reason_clone,
+                                        diagnostics: stream_diagnostics,
                                         attempt_started_ms: Some(attempt_started_ms_val),
                                         queue_wait_ms: queue_wait_ms_val,
                                         scheduling_ms: scheduling_ms_val,
@@ -13373,6 +14168,7 @@ impl FailoverRunner {
         GatewayError,
     > {
         self.dispatch_built_attempt_with_sub_key(
+            &mut None,
             ctx,
             draft,
             slot_ctx,
@@ -13486,6 +14282,7 @@ impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_built_attempt_with_sub_key(
         &self,
+        hop_request_id: &mut Option<String>,
         ctx: &UnifiedRequestContext,
         draft: &AttemptDraft,
         slot_ctx: &SlotContext,
@@ -13899,6 +14696,7 @@ impl FailoverRunner {
                     is_tool_continuation: Some(uds_is_tool_continuation),
                     now_sec: Some((self.engine().now_ms() / 1000) as i64),
                 };
+                *hop_request_id = correlation_id(&req.request_id);
                 let resp = self
                     .crag_client()
                     .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), false)
@@ -14106,7 +14904,7 @@ impl FailoverRunner {
                     headers: Some(header_map_to_btree(&outbound.headers)),
                     cli_final_headers: None,
                 });
-                let mut resp = self
+                let response = self
                     .gemini_client()
                     .dispatch_turn(
                         vm_rec,
@@ -14116,7 +14914,14 @@ impl FailoverRunner {
                         turn_binding,
                         turn_session,
                     )
-                    .await?;
+                    .await;
+                *hop_request_id = outbound
+                    .transport_envelope
+                    .as_ref()
+                    .and_then(|e| e.get("request_id"))
+                    .and_then(Value::as_str)
+                    .and_then(correlation_id);
+                let mut resp = response?;
                 if resp.status == StatusCode::NOT_FOUND
                     && outbound.endpoint_path.ends_with("/responses/compact")
                 {
@@ -14145,7 +14950,7 @@ impl FailoverRunner {
                     } else {
                         fb_timeout
                     };
-                    resp = self
+                    let response = self
                         .gemini_client()
                         .dispatch_turn(
                             vm_rec,
@@ -14155,7 +14960,14 @@ impl FailoverRunner {
                             turn_binding,
                             turn_session,
                         )
-                        .await?;
+                        .await;
+                    *hop_request_id = fallback
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|e| e.get("request_id"))
+                        .and_then(Value::as_str)
+                        .and_then(correlation_id);
+                    resp = response?;
                 }
                 let mut dec = GeminiUpstreamEventDecoder::new(
                     Some(slot_ctx.account_id.clone()),
@@ -14734,6 +15546,7 @@ impl FailoverRunner {
         err_code: &str,
         err_message: &str,
         rendered: &RenderedClientResponse,
+        selected: Option<(&str, &str, i32, Option<&gateway_risk::AccountBlock>)>,
     ) {
         if log_cfg.is_off() {
             return;
@@ -14774,7 +15587,7 @@ impl FailoverRunner {
             .map(|sid| serde_json::json!({ "ban_session_id": sid }).to_string());
         let jev_state = (err_code == "policy_blocked" || err_code == "refusal_guard")
             .then(|| "blocked".to_owned());
-        let row = UsageLogRow {
+        let mut row = UsageLogRow {
             id: uuid::Uuid::new_v4().to_string(),
             request_id: ctx.request_id.to_string(),
             created_at: crate::error::format_utc_rfc3339_ms(now_ms),
@@ -14811,6 +15624,17 @@ impl FailoverRunner {
             user_agent,
             ..UsageLogRow::default()
         };
+        if let Some((vm_id, account_id, hops, block)) = selected {
+            row.vm_id = Some(vm_id.to_owned());
+            row.account_id = Some(account_id.to_owned());
+            row.final_account_id = row.account_id.clone();
+            row.attempt_count = Some(hops);
+            if let Some(block) = block {
+                row.via = block.via.clone().or(row.via);
+                row.final_state = block.final_state.clone().or(row.final_state);
+                row.intercept = block.intercept.clone();
+            }
+        }
         let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {
             Some(inbound_body_json)
         } else {
@@ -14837,9 +15661,13 @@ impl FailoverRunner {
         error_code: Option<String>,
         err_text: String,
         stop_reason: Option<&'static str>,
+        is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Option<gateway_store::BanRecord> {
+        if is_auto_mode_classifier {
+            return None;
+        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let req_id_log = request_id.clone();
         let mut risk_task = tokio::spawn(async move {
@@ -14897,9 +15725,13 @@ impl FailoverRunner {
         error_message: String,
         stop_reason: Option<&'static str>,
         device_trusted: bool,
+        is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
+        if is_auto_mode_classifier {
+            return;
+        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let mut task = tokio::spawn(async move {
             let _inflight = inflight_token;
@@ -14913,6 +15745,7 @@ impl FailoverRunner {
                     error_message: error_message.as_str(),
                     stop_reason,
                     device_trusted,
+                    is_auto_mode_classifier,
                 })
                 .await;
         });
@@ -15109,7 +15942,7 @@ impl FailoverRunner {
                 account_id: Some(log_ctx.account_id.to_owned()),
                 model: (!log_ctx.facts.requested_model.is_empty())
                     .then(|| log_ctx.facts.requested_model.clone()),
-                selection_reason: log_ctx.selection_reason.map(str::to_owned),
+
                 started_at: Some(crate::error::format_utc_rfc3339_ms(log_ctx.hop_started_ms)),
                 completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
                 upstream_status: Some(upstream_status_i32),
@@ -15123,7 +15956,7 @@ impl FailoverRunner {
                 error_code: Some("refusal_guard".to_owned()),
                 upstream_type,
                 error_details_json: details_json,
-                ..RequestAttemptRow::default()
+                ..log_ctx.diagnostics.row()
             };
             self.enqueue_terminal_usage_with_debug(
                 ctx,
@@ -15214,6 +16047,7 @@ fn insert_gemini_429_flavour_details(
 }
 
 fn gemini_429_flavour_details_json(
+    attempt_details: &mut serde_json::Map<String, Value>,
     http_status: u16,
     error_code: Option<&str>,
     error_text: &str,
@@ -15222,7 +16056,8 @@ fn gemini_429_flavour_details_json(
     if !insert_gemini_429_flavour_details(&mut map, http_status, error_code, error_text) {
         return None;
     }
-    serde_json::to_string(&Value::Object(map)).ok()
+    attempt_details.extend(map.clone());
+    Some(Value::Object(map).to_string())
 }
 
 fn resolve_target_channel(
@@ -15263,6 +16098,7 @@ fn resolve_target_channel(
 }
 
 async fn hold_until_first_stream_commit(
+    diagnostics: &mut AttemptDiagnostics,
     up_stream: &mut UnifiedRawStream,
     decoder: &mut AnyUpstreamDecoder,
     upstream_is_sse: bool,
@@ -15293,6 +16129,9 @@ async fn hold_until_first_stream_commit(
             retryable: true,
             is_context_length_exceeded: false,
         })?;
+        if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+            diagnostics.observe_body(&body);
+        }
         let (evs, _st) = decode_nonstreaming_upstream_json(
             decoder.vendor_wire_protocol(),
             Some(origin_account_id),
@@ -15331,6 +16170,7 @@ async fn hold_until_first_stream_commit(
             Some(Ok(chunk)) => {
                 if upstream_is_sse {
                     for (ev_name, data) in framer.push_bytes(&chunk) {
+                        diagnostics.observe_frame(ev_name.as_deref(), &data);
                         decoder
                             .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
                             .map_err(|e| CanonicalStreamError {
@@ -15400,6 +16240,7 @@ async fn hold_until_first_stream_commit(
             None => {
                 if upstream_is_sse {
                     for (ev_name, data) in framer.finish_eof() {
+                        diagnostics.observe_frame(ev_name.as_deref(), &data);
                         decoder
                             .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
                             .map_err(|e| CanonicalStreamError {
@@ -15587,6 +16428,7 @@ fn sse_frame_is_substantive_progress(
 
 #[allow(clippy::too_many_arguments)]
 async fn collect_full_response_from_upstream(
+    diagnostics: &mut AttemptDiagnostics,
     up_stream: &mut UnifiedRawStream,
     decoder: &mut AnyUpstreamDecoder,
     upstream_is_sse: bool,
@@ -15665,6 +16507,7 @@ async fn collect_full_response_from_upstream(
             is_context_length_exceeded: false,
         })?;
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            diagnostics.observe_body(&val);
             extra_billing.merge_from_json(&val);
             if let Some(iters) = val
                 .get("usage")
@@ -15732,6 +16575,7 @@ async fn collect_full_response_from_upstream(
                 let batch = framer.push_bytes(&chunk);
                 collection.observe_sse(&batch);
                 for (ev_name, data) in batch {
+                    diagnostics.observe_frame(ev_name.as_deref(), &data);
                     extra_billing.maybe_merge_raw_str(&data);
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut evs)
@@ -15791,6 +16635,7 @@ async fn collect_full_response_from_upstream(
             let mut tail_evs = Vec::new();
             if upstream_is_sse {
                 for (ev_name, data) in framer.finish_eof() {
+                    diagnostics.observe_frame(ev_name.as_deref(), &data);
                     extra_billing.maybe_merge_raw_str(&data);
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
@@ -16082,7 +16927,7 @@ struct UnifiedUsageLogMeta {
     has_tools: bool,
     attempt_count: i32,
     attempt_no: i32,
-    selection_reason: Option<String>,
+    diagnostics: AttemptDiagnostics,
     attempt_started_ms: Option<u64>,
     queue_wait_ms: Option<i64>,
     scheduling_ms: Option<i64>,
@@ -16307,7 +17152,7 @@ async fn record_usage_and_billing_impl(
             vm_id: Some(slot_id.to_owned()),
             account_id: Some(account_id.to_owned()),
             model: Some(req_model.to_owned()),
-            selection_reason: meta.selection_reason.clone(),
+
             started_at: Some(crate::error::format_utc_rfc3339_ms(
                 meta.attempt_started_ms
                     .unwrap_or_else(|| now_ms.saturating_sub(duration_ms.max(0) as u64)),
@@ -16329,9 +17174,21 @@ async fn record_usage_and_billing_impl(
             latency_ms: Some(duration_ms),
             queue_wait_ms: meta.queue_wait_ms,
             scheduling_ms: meta.scheduling_ms,
+            upstream_type: attempt_error_code.as_ref().map(|code| {
+                meta.diagnostics
+                    .upstream_type
+                    .clone()
+                    .unwrap_or_else(|| code.clone())
+            }),
+            error_details_json: attempt_error_code.as_deref().map(|code| {
+                meta.diagnostics.failure_details(
+                    200,
+                    code,
+                    meta.diagnostics.upstream_type.as_deref().or(Some(code)),
+                )
+            }),
             error_code: attempt_error_code,
-            upstream_type: None,
-            ..RequestAttemptRow::default()
+            ..meta.diagnostics.row()
         };
         if meta.log_cfg.is_off() {
             codex_overload::enqueue_attempt(
@@ -17421,7 +18278,12 @@ mod tests {
         });
 
         let mut extra_gem = BTreeMap::new();
-        populate_acp_extra_fields(&routing_with_acp, TargetChannel::GeminiCrag, &mut extra_gem);
+        populate_acp_extra_fields(
+            &routing_with_acp,
+            TargetChannel::GeminiCrag,
+            None,
+            &mut extra_gem,
+        );
         assert_eq!(extra_gem.get("acp_admission_v1"), Some(&json!(true)));
         assert_eq!(
             extra_gem
@@ -17435,6 +18297,7 @@ mod tests {
         populate_acp_extra_fields(
             &routing_with_acp,
             TargetChannel::CcNativeCrag,
+            None,
             &mut extra_cc,
         );
         assert!(!extra_cc.contains_key("acp_admission_v1"));
@@ -17473,6 +18336,7 @@ mod tests {
         populate_acp_extra_fields(
             &routing_with_acp,
             TargetChannel::GeminiCrag,
+            None,
             &mut draft_with_acp.passthrough_mut().extra_fields,
         );
         let slot_ctx = SlotContext {
@@ -17497,6 +18361,168 @@ mod tests {
             .unwrap();
         let env_legacy = out_legacy.transport_envelope.unwrap();
         assert_eq!(env_legacy["system_prompt_mode"], "zero");
+    }
+
+    #[test]
+    fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_precedence_and_forgery_guard() {
+        use crate::craggemini_client::WorkerAcpCapabilities;
+        let negotiated = Some(WorkerAcpCapabilities {
+            acp_admission_v1: Some(true),
+            acp_custom_agent_v1: Some(true),
+        });
+        // `routing.json` WITHOUT any hand-written ACP flags (live `zero-routing.noflag.json` shape).
+        let routing_noflag = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "zero",
+                "craggemini_inbound_system_mode": "strict_pure",
+                "craggemini_system_placement": "contents"
+            }
+        });
+        let routing_explicit_off = json!({
+            "compatibility": { "craggemini_persona_preset": "zero" },
+            "gemini": { "target_protocol_capabilities": { "acp_custom_agent_v1": false } }
+        });
+        let slot_ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            slot_id: CompactString::const_new("genv-auto"),
+            account_id: CompactString::const_new("acct-auto"),
+            persona_preset: Some(CompactString::const_new("zero")),
+            ..SlotContext::default()
+        };
+        let forged = json!({
+            "system_prompt_mode": "zero",
+            "custom_agent_profile": "crag-terminal-agent",
+            "acp_custom_agent_v1": true,
+            "acp_admission_v1": true,
+            "capabilities": ["acp_custom_agent_v1"],
+            "target_protocol_capabilities": { "acp_custom_agent_v1": true, "acp_admission_v1": true },
+            "gemini_routing_config": { "compatibility": { "craggemini_persona_preset": "zero" } }
+        });
+        let body_for = |ep: &InboundEndpointKind, forge: bool| -> Vec<u8> {
+            let mut base = match ep {
+                InboundEndpointKind::AnthropicMessages => json!({
+                    "model": "gemini-4-neon", "max_tokens": 64,
+                    "system": "SYS_AUTO: be terse.",
+                    "messages": [{ "role": "user", "content": "Reply with exactly: AUTO_OK" }]
+                }),
+                InboundEndpointKind::OpenAiResponsesHttp => json!({
+                    "model": "gemini-4-neon", "instructions": "SYS_AUTO: be terse.",
+                    "input": [{ "role": "user", "content": "Reply with exactly: AUTO_OK" }]
+                }),
+                InboundEndpointKind::OpenAiChatCompletions => json!({
+                    "model": "gemini-4-neon",
+                    "messages": [
+                        { "role": "system", "content": "SYS_AUTO: be terse." },
+                        { "role": "user", "content": "Reply with exactly: AUTO_OK" }
+                    ]
+                }),
+                InboundEndpointKind::Gemini { .. } => json!({
+                    "systemInstruction": { "parts": [{ "text": "SYS_AUTO: be terse." }] },
+                    "contents": [{ "role": "user", "parts": [{ "text": "Reply with exactly: AUTO_OK" }] }]
+                }),
+                _ => unreachable!(),
+            };
+            if forge {
+                for (k, v) in forged.as_object().unwrap() {
+                    base[k] = v.clone();
+                }
+            }
+            serde_json::to_vec(&base).unwrap()
+        };
+        let envelope_for = |ep: &InboundEndpointKind,
+                            routing: &Value,
+                            caps: Option<WorkerAcpCapabilities>,
+                            forge: bool|
+         -> Value {
+            let parsed =
+                parse_normalized_for_endpoint(ep, &body_for(ep, forge), &HeaderMap::new()).unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+            populate_acp_extra_fields(
+                routing,
+                TargetChannel::GeminiCrag,
+                caps,
+                &mut draft.passthrough_mut().extra_fields,
+            );
+            GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(routing))
+                .sanitize(&mut draft, &slot_ctx)
+                .unwrap();
+            GeminiNativeBuilder::default()
+                .fill(&draft, &slot_ctx)
+                .unwrap()
+                .transport_envelope
+                .unwrap()
+        };
+        let endpoints = [
+            InboundEndpointKind::AnthropicMessages,
+            InboundEndpointKind::OpenAiResponsesHttp,
+            InboundEndpointKind::OpenAiChatCompletions,
+            InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-4-neon:generateContent".to_owned(),
+            },
+        ];
+        for ep in &endpoints {
+            // 1. No hand-written flag + worker declares acp_custom_agent_v1 -> auto custom agent
+            //    (unified `coding-agent` profile since #4297 for every inbound protocol).
+            let env = envelope_for(ep, &routing_noflag, negotiated, false);
+            assert_eq!(env["system_prompt_mode"], "zero", "{ep:?}: {env}");
+            assert_eq!(env["custom_agent_profile"], "coding-agent", "{ep:?}: {env}");
+
+            // 2. Worker did NOT declare the capability (probe failed / older worker) -> no profile.
+            for caps in [
+                None,
+                Some(WorkerAcpCapabilities {
+                    acp_admission_v1: Some(true),
+                    acp_custom_agent_v1: None,
+                }),
+            ] {
+                let env = envelope_for(ep, &routing_noflag, caps, false);
+                assert!(
+                    env.get("custom_agent_profile").is_none(),
+                    "{ep:?} caps={caps:?}: {env}"
+                );
+            }
+
+            // 3. Explicit routing `acp_custom_agent_v1=false` beats the negotiated worker flag.
+            let env = envelope_for(ep, &routing_explicit_off, negotiated, false);
+            assert!(
+                env.get("custom_agent_profile").is_none(),
+                "{ep:?} explicit off must win: {env}"
+            );
+
+            // 4. Inbound forgery of capabilities / profile / preset is stripped: with no
+            //    negotiated capability nothing is emitted, and with negotiation the forged
+            //    `crag-terminal-agent` slug never reaches the envelope.
+            let env = envelope_for(ep, &routing_noflag, None, true);
+            assert!(
+                env.get("custom_agent_profile").is_none(),
+                "{ep:?} forged: {env}"
+            );
+            let env = envelope_for(ep, &routing_noflag, negotiated, true);
+            assert_eq!(env["custom_agent_profile"], "coding-agent", "{ep:?}: {env}");
+        }
+
+        // 5. populate_acp_extra_fields precedence directly.
+        let mut extra = BTreeMap::new();
+        populate_acp_extra_fields(
+            &routing_explicit_off,
+            TargetChannel::GeminiCrag,
+            negotiated,
+            &mut extra,
+        );
+        assert_eq!(extra.get("acp_custom_agent_v1"), Some(&json!(false)));
+        assert_eq!(extra.get("acp_admission_v1"), Some(&json!(true)));
+        let mut extra = BTreeMap::new();
+        populate_acp_extra_fields(&routing_noflag, TargetChannel::GeminiCrag, None, &mut extra);
+        assert!(!extra.contains_key("acp_custom_agent_v1"));
+        assert!(!extra.contains_key("target_protocol_capabilities"));
+        let mut extra = BTreeMap::new();
+        populate_acp_extra_fields(
+            &routing_noflag,
+            TargetChannel::CcNativeCrag,
+            negotiated,
+            &mut extra,
+        );
+        assert!(extra.is_empty(), "non-Gemini channels never get ACP caps");
     }
 
     struct StubFleetStore {
@@ -17660,7 +18686,7 @@ mod tests {
         let routing_default = json!({});
         let short = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#;
         assert_eq!(
-            estimate_anthropic_large_cold(short, &routing_default),
+            estimate_anthropic_large_cold(short, &routing_default).for_attempt(1),
             (false, Some((short.len() as u64) / 4))
         );
 
@@ -17670,19 +18696,46 @@ mod tests {
             "messages": [{"role": "user", "content": big_text}]
         }))
         .unwrap();
-        let (is_cold, est_cold) = estimate_anthropic_large_cold(&cold_body, &routing_default);
+        let (is_cold, est_cold) =
+            estimate_anthropic_large_cold(&cold_body, &routing_default).for_attempt(1);
         assert!(is_cold);
         assert!(est_cold.unwrap() >= 100_000);
 
-        let warm_body = serde_json::to_vec(&json!({
+        let mut body = json!({
             "model": "claude-sonnet-4-6",
             "system": [{"type": "text", "text": big_text, "cache_control": {"type": "ephemeral"}}],
             "messages": [{"role": "user", "content": "short follow-up"}]
-        }))
-        .unwrap();
-        let (is_warm_cold, est_warm) = estimate_anthropic_large_cold(&warm_body, &routing_default);
-        assert!(!is_warm_cold);
-        assert!(est_warm.unwrap() < 100);
+        });
+        let estimate = |body: &Value| {
+            estimate_anthropic_large_cold(&serde_json::to_vec(body).unwrap(), &routing_default)
+        };
+        // The first turn writes the prefix; it cannot assume a previous cache read.
+        let first = estimate(&body);
+        assert!(first.for_attempt(1).0);
+        body["messages"] = json!([
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"short follow-up"}
+        ]);
+        let follow_up = estimate(&body);
+        assert!(!follow_up.for_attempt(1).0);
+        assert!(follow_up.for_attempt(1).1.unwrap() < 100);
+        assert!(follow_up.for_attempt(2).0);
+        assert!(follow_up.for_attempt(2).1.unwrap() >= 100_000);
+
+        body["system"][0]["cache_control"] = Value::Null;
+        body["tools"] = json!([{"name":"read","input_schema":{"type":"object","properties":{
+            "cache_control":{"type":"string"}
+        }}}]);
+        assert!(estimate(&body).for_attempt(1).0);
+        body["tools"] = json!([]);
+        body["cache_control"] = json!({"type":"ephemeral"});
+        assert!(estimate(&body).for_attempt(1).0);
+        body["messages"][2]["content"] = json!([{
+            "type":"text","text":"长".repeat(110_000),"cache_control":{"type":"ephemeral"}
+        }]);
+        body["system"][0]["cache_control"] = json!({"type":"ephemeral"});
+        assert!(estimate(&body).for_attempt(1).0);
     }
 
     struct CaptureLogSink {
@@ -18130,7 +19183,10 @@ mod tests {
             vm_id: "vm-a-01",
             account_id: "acct-claude-1",
             model: "claude-opus-4-7",
-            selection_reason: Some("Some(SessionHit)"),
+            diagnostics: AttemptDiagnostics {
+                selection_reason: "session_hit".into(),
+                ..Default::default()
+            },
             hop_started_ms: 1_790_000_000_000,
             now_ms: 1_790_000_000_450,
             queue_wait_ms: Some(12),
@@ -18156,7 +19212,7 @@ mod tests {
         assert_eq!(fail_attempts[0].downstream_committed, Some(0));
         assert_eq!(
             fail_attempts[0].selection_reason.as_deref(),
-            Some("Some(SessionHit)")
+            Some("session_hit")
         );
         assert_eq!(fail_attempts[0].error_code.as_deref(), Some("upstream_529"));
         assert!(
@@ -18814,6 +19870,7 @@ mod tests {
             populate_acp_extra_fields(
                 routing,
                 TargetChannel::GeminiCrag,
+                None,
                 &mut draft.passthrough_mut().extra_fields,
             );
             apply_pool_prompt_policy_to_draft(&mut draft, &pool_policy, false, false);
@@ -27859,5 +28916,33 @@ mod tests {
         });
 
         srv.abort();
+    }
+
+    #[test]
+    fn gemini_session_preset_store_freezes_existing_session_and_uses_latest_for_new() {
+        let store = GeminiSessionPresetStore::new();
+        // Turn 1 of Session A starts while global preset is official_full -> frozen to official_full
+        let turn1 = store.resolve_or_freeze(Some("k1:pool1:0:sess-a"), None, Some("official_full"));
+        assert_eq!(turn1.as_str(), "official_full");
+        // Upstream reports conversation_id for Session A
+        store.remember_conv_id("conv_session_a_01", Some(turn1.as_str()));
+
+        // Operator flips global preset to "zero"
+        // Turn 2 of Session A (by session key) keeps frozen official_full
+        let turn2 = store.resolve_or_freeze(Some("k1:pool1:0:sess-a"), None, Some("zero"));
+        assert_eq!(turn2.as_str(), "official_full");
+
+        // Tool-continuation of Session A (by conversation_id only) also keeps frozen official_full
+        let tool_cont = store.resolve_or_freeze(None, Some("conv_session_a_01"), Some("zero"));
+        assert_eq!(tool_cont.as_str(), "official_full");
+
+        // Brand-new Session B picks up and freezes the new global preset "zero"
+        let sess_b = store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("zero"));
+        assert_eq!(sess_b.as_str(), "zero");
+
+        // Subsequent flip back to official_full does not affect Session B
+        let sess_b_turn2 =
+            store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("official_full"));
+        assert_eq!(sess_b_turn2.as_str(), "zero");
     }
 }

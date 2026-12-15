@@ -88,6 +88,14 @@ pub fn default_sticky_escape_error_rate() -> f64 {
     DEFAULT_STICKY_ESCAPE_ERROR_RATE
 }
 
+/// R7 (#4280): per-session cooldown window after a quality-driven sticky escape.
+/// Prevents rapid ping-pong escapes when a newly selected slot also experiences long-context TTFT.
+pub const DEFAULT_STICKY_ESCAPE_COOLDOWN_MS: u64 = 180_000;
+
+pub fn default_sticky_escape_cooldown_ms() -> u64 {
+    DEFAULT_STICKY_ESCAPE_COOLDOWN_MS
+}
+
 fn default_machine_ttl_seconds() -> u64 {
     604_800 // 7 days
 }
@@ -107,6 +115,9 @@ fn default_prompt_preset() -> CompactString {
 /// Serde field defaults (0.95) preserve legacy Rust admission when JSON omits the object.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodexQuotaPolicy {
+    /// Optional cutoff for new conversations only. Zero keeps legacy admission.
+    #[serde(default)]
+    pub new_session_ratio: f64,
     #[serde(default = "default_codex_quota_limit_5h")]
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
@@ -124,6 +135,7 @@ fn default_codex_quota_limit_7d() -> f64 {
 impl Default for CodexQuotaPolicy {
     fn default() -> Self {
         Self {
+            new_session_ratio: 0.0,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
         }
@@ -664,6 +676,9 @@ pub struct PoolConfig {
     /// R7: error-rate EWMA threshold (0..=1); escape when the EWMA is strictly above it.
     #[serde(default = "default_sticky_escape_error_rate")]
     pub sticky_escape_error_rate: f64,
+    /// R7 (#4280): per-session cooldown window (ms) after a quality escape.
+    #[serde(default = "default_sticky_escape_cooldown_ms")]
+    pub sticky_escape_cooldown_ms: u64,
     #[serde(default = "default_true")]
     pub machine_sticky_enabled: bool,
     #[serde(default = "default_machine_ttl_seconds")]
@@ -743,6 +758,7 @@ impl Default for PoolConfig {
             sticky_escape_enabled: default_sticky_escape_enabled(),
             sticky_escape_ttft_ms: default_sticky_escape_ttft_ms(),
             sticky_escape_error_rate: default_sticky_escape_error_rate(),
+            sticky_escape_cooldown_ms: default_sticky_escape_cooldown_ms(),
             machine_sticky_enabled: true,
             machine_ttl_seconds: default_machine_ttl_seconds(),
             session_sticky_enabled: true,

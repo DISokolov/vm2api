@@ -4,9 +4,11 @@ import tailwindcss from '@tailwindcss/vite'
 import { tanstackRouter } from '@tanstack/router-plugin/vite'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { vm2I18n } from './i18n/plugin.ts'
 
 export default defineConfig({
   plugins: [
+    vm2I18n(),
     tanstackRouter({
       target: 'react',
       autoCodeSplitting: true,

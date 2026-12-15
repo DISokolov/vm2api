@@ -1,6 +1,6 @@
 import path from 'node:path'
 import type { Plugin } from 'vite'
-import { I18N_DIR, LOCALES_DIR, SRC_DIR, loadConfig, scanLogicKeys } from './project.ts'
+import { I18N_DIR, LOCALES_DIR, SRC_DIR, type Logic, loadConfig, scanLogic } from './project.ts'
 import { RUNTIME_ID, isSourceFile, transformSource } from './transform.ts'
 
 export function vm2I18n(): Plugin {
@@ -8,7 +8,7 @@ export function vm2I18n(): Plugin {
   const srcPrefix = SRC_DIR.replace(/\\/g, '/') + '/'
   const localesPrefix = LOCALES_DIR.replace(/\\/g, '/') + '/'
   const enabled = !process.env.VITEST
-  let logicKeys = new Set<string>()
+  let logic: Logic = { keys: new Set(), names: new Set() }
   let config = loadConfig()
 
   return {
@@ -17,7 +17,7 @@ export function vm2I18n(): Plugin {
     buildStart() {
       if (!enabled) return
       config = loadConfig()
-      logicKeys = scanLogicKeys()
+      logic = scanLogic()
     },
     resolveId(id) {
       if (id === RUNTIME_ID) return runtimeFile
@@ -33,11 +33,13 @@ export function vm2I18n(): Plugin {
       }
       if (!file.startsWith(srcPrefix) || !isSourceFile(file)) return null
       const result = transformSource(code, file, {
-        logicKeys,
+        logicKeys: logic.keys,
+        logicNames: logic.names,
         exclude: config.exclude,
         allow: config.allow,
       })
-      for (const key of result.analysis.logicKeys) logicKeys.add(key)
+      for (const key of result.analysis.logicKeys) logic.keys.add(key)
+      for (const name of result.analysis.logicNames) logic.names.add(name)
       if (result.code === null) return null
       return { code: result.code, map: null }
     },

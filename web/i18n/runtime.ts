@@ -1,3 +1,5 @@
+import { Fragment, type ReactNode, createElement } from 'react'
+
 export type Lang = 'zh' | 'en' | 'ru'
 
 export const LANGUAGES: { code: Lang; label: string }[] = [
@@ -57,20 +59,36 @@ const chain: Dictionary[] =
       ? [dictionary('en')]
       : []
 
-export function __vm2tr(key: string, args?: readonly unknown[]): string {
-  let text = key
+function lookup(key: string): string {
   for (const dict of chain) {
     const value = dict[key]
-    if (value) {
-      text = value
-      break
-    }
+    if (value) return value
   }
+  return key
+}
+
+export function __vm2tr(key: string, args?: readonly unknown[]): string {
+  const text = lookup(key)
   if (!args) return text
   return text.replace(/\{(\d+)\}/g, (match, index: string) => {
     const i = Number(index)
     return i < args.length ? String(args[i]) : match
   })
+}
+
+export function __vm2trx(key: string, args: readonly ReactNode[]): ReactNode {
+  const parts: ReactNode[] = []
+  lookup(key)
+    .split(/\{(\d+)\}/)
+    .forEach((part, i) => {
+      if (i % 2 === 0) {
+        if (part) parts.push(part)
+      } else {
+        const index = Number(part)
+        parts.push(index < args.length ? args[index] : `{${part}}`)
+      }
+    })
+  return createElement(Fragment, null, ...parts)
 }
 
 export function setLanguage(lang: Lang): void {

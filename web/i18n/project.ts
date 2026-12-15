@@ -29,13 +29,19 @@ export function listSourceFiles(dir: string = SRC_DIR): string[] {
   return out.sort()
 }
 
-export function scanLogicKeys(files: string[] = listSourceFiles()): Set<string> {
-  const keys = new Set<string>()
-  for (const file of files) {
-    const code = fs.readFileSync(file, 'utf8')
-    for (const key of analyze(code, file).logicKeys) keys.add(key)
+export type Logic = { keys: Set<string>; names: Set<string> }
+
+export function scanLogic(files: string[] = listSourceFiles()): Logic {
+  const sources = files.map((file) => [file, fs.readFileSync(file, 'utf8')] as const)
+  const names = new Set<string>()
+  for (const [file, code] of sources) {
+    for (const name of analyze(code, file).logicNames) names.add(name)
   }
-  return keys
+  const keys = new Set<string>()
+  for (const [file, code] of sources) {
+    for (const key of analyze(code, file, { logicNames: names }).logicKeys) keys.add(key)
+  }
+  return { keys, names }
 }
 
 export function readTitle(): string | undefined {

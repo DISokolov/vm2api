@@ -22,6 +22,7 @@ use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::integration_v1::IntegrationRuntime;
 use crate::cp_routes::jev_ops::{GatewayJevModelLister, GatewayJevRuntime};
 use crate::cp_routes::other_routes::WebDistServer;
+use crate::cp_wire::notify::{ProcessNotify, ProcessPorts};
 use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::proxy::GatewayRuntimeMeta;
 use crate::wiring::WiredGatewayRuntime;
@@ -62,6 +63,8 @@ use vm2_hostports::stores::{
     SupplierTagStore,
 };
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
+use vm2_notify::monitor::Monitor as NotifyMonitor;
+use vm2_notify::noise::PgAudit;
 use vm2_panel::handlers::proxies::{
     EgressRunner, NodeList, PgProxyPersistence, ProxyService, SharedSlots,
 };
@@ -73,6 +76,7 @@ use vm2_panel::handlers::slots::sched::SlotSchedRuntime;
 use vm2_panel::handlers::slots::view::ListInputs;
 use vm2_panel::lifecycle::HandoverRole;
 use vm2_panel::mutation::MutationPlan;
+use vm2_panel::notify::NotifyService;
 use vm2_panel::p5::P5Deps;
 use vm2_panel::p7::{NoGemini, P7Deps, SchedulerHooks, SlotViews};
 use vm2_panel::p10::{
@@ -136,6 +140,21 @@ fn panel_role_from_gateway(role: GatewayRole) -> HandoverRole {
         GatewayRole::Leader => HandoverRole::Leader,
         GatewayRole::Standby => HandoverRole::Standby,
         GatewayRole::Draining => HandoverRole::Draining,
+    }
+}
+
+/// Base directory whose `config/` holds `distill-rules.json` / `intercept-rules.json` for the
+/// panel (`P5Deps.config_root`, `P10Deps::new`). Node reads them from `<ROOT>/config/` with
+/// `ROOT = <project_root>/src` (`src/lib/core/config.mjs`), so a checkout or image with
+/// `<project_root>/src/config/` uses `<project_root>/src`; a layout that ships the files in
+/// `<project_root>/config/` keeps `<project_root>`. Decided on the directory, not the file, so a
+/// first save lands where Node reads.
+fn panel_config_root(project_root: &std::path::Path) -> std::path::PathBuf {
+    let src = project_root.join("src");
+    if src.join("config").is_dir() {
+        src
+    } else {
+        project_root.to_path_buf()
     }
 }
 
@@ -495,7 +514,7 @@ fn pg_panel_user_exists(
             let Ok(c) = pool.get().await else {
                 return false;
             };
-            c.query_opt("SELECT 1 FROM panel_users WHERE id = $1 LIMIT 1", &[&uid])
+            c.query_opt("SELECT 1 FROM users WHERE id = $1 LIMIT 1", &[&uid])
                 .await
                 .ok()
                 .flatten()
@@ -1451,17 +1470,27 @@ impl ControlPlaneRuntime {
             Arc::new(|| vm2_store::jscompat_local::iso_from_ms(now_ms())),
         ));
 
-        // 5. Routing runtime (`data/routing.json`) hooked to immediate topology resync.
-        let routing_path = cfg.data_dir.join("routing.json");
+        // 5. Routing runtime (`cfg.routing_file`, `KIN_ROUTING_FILE` or `src/config/routing.json`) hooked to immediate topology resync.
+        let routing_path = cfg.routing_file.clone();
         let routing_doc =
             vm2_core::routing::load_routing_config(&routing_path).unwrap_or_else(|_| json!({}));
-        let routing = Arc::new(RoutingRuntime::new(
+        // 5a. Notify service over the five channel senders (`cp_wire::notify`); routing saves
+        //     reach it (`setConfig`) through `RoutingRuntime::notify`.
+        let notify_backend = ProcessNotify::new(&vm2_core::EnvMap::from_process());
+        let notify_svc = Arc::new(
+            NotifyService::new(vm2_store.clone(), routing_doc.get("notify")).with_backend(
+                Arc::clone(&notify_backend) as Arc<dyn vm2_panel::notify::NotifyBackend>,
+            ),
+        );
+        let mut routing_rt = RoutingRuntime::new(
             routing_path,
             routing_doc,
             Arc::new(GatewayRoutingHooks {
                 trigger: Arc::clone(&trigger),
             }),
-        ));
+        );
+        routing_rt.notify = Some(Arc::clone(&notify_svc));
+        let routing = Arc::new(routing_rt);
 
         // 6. Scheduler event hub bridged directly from the embedded `SchedulerEngine`.
         let sched_hub = Arc::new(SchedulerEventHub::new(engine.health().epoch.to_string()));
@@ -1494,10 +1523,10 @@ impl ControlPlaneRuntime {
                 .ok()
                 .or_else(|| std::env::var("REFUSAL_GUARD").ok())
                 .or_else(|| std::env::var("KIN_REFUSAL_GUARD").ok()),
-            config_root: cfg.project_root.clone(),
+            config_root: panel_config_root(&cfg.project_root),
             backup: None,
             routing: Some(Arc::clone(&routing)),
-            notify: None,
+            notify: Some(Arc::clone(&notify_svc)),
             distill_factory: None,
             evidence: None,
         });
@@ -1645,7 +1674,7 @@ impl ControlPlaneRuntime {
             cluster_cache: Arc::new(vm2_panel::handlers::cluster::ClusterCache::default()),
         });
 
-        let mut p10_deps = P10Deps::new(&cfg.project_root);
+        let mut p10_deps = P10Deps::new(&panel_config_root(&cfg.project_root));
         p10_deps.routing = Some(Arc::clone(&routing));
         p10_deps.slots = Arc::new(FileLegacySlots {
             vm_store: Arc::clone(&vm_store),
@@ -1857,6 +1886,25 @@ impl ControlPlaneRuntime {
                 }
             }),
         );
+        // 10a. Pool notify monitor (leader job `notify-monitor`; panel preview / test / report go
+        //      through the backend).
+        let notify_monitor = Arc::new(NotifyMonitor::new(
+            &notify_svc.config(),
+            Arc::new(ProcessPorts {
+                store: vm2_store.clone(),
+                p10: panel_state.p10.clone(),
+                p8: panel_state.p8.clone(),
+                crag_cache: parking_lot::Mutex::new(None),
+                notify: Arc::clone(&notify_backend),
+                started: std::time::Instant::now(),
+            }),
+            Some(Arc::new(PgAudit {
+                repo: vm2_store.notify_audit(),
+            })),
+            public_base_url.as_deref().unwrap_or(""),
+        ));
+        notify_backend.attach(notify_monitor);
+        crate::cp_wire::notify::register(&jobs, Arc::clone(&notify_backend));
         jobs.start();
 
         let integration = IntegrationRuntime::new(
@@ -1945,31 +1993,56 @@ impl ControlPlaneRuntime {
         }
     }
 
-    /// Blue-green `SIGUSR1` demotion:
-    /// 1. Mark panel lifecycle `Draining` (rejects new panel writes with `503 controller_draining`).
-    /// 2. Stop Leader-only background jobs (`RoleCell` + `JobRunner::cancel_leader_runs`).
-    /// 3. Demote cluster relay sockets (`ClusterManager::set_leader(false)` + `demote_relays`).
-    /// 4. Close all active panel SSE streams and terminal WebSockets with WS `1001` (`Going Away`).
-    pub async fn begin_handover_demote(&self, _timeout: Duration) {
+    /// Blue-green `SIGUSR1` step 1: close the panel write gate & leader jobs gate and cancel
+    /// in-flight leader runs except must-finish runs.
+    pub fn stop_leader_jobs_for_handover(&self) -> Vec<&'static str> {
         self.panel_state.lifecycle.set_role(HandoverRole::Draining);
         self.role.stop_leader_jobs();
-        self.role.set_role(Vm2Role::Draining);
         let cancelled = self.jobs.cancel_leader_runs();
+        if !cancelled.is_empty() {
+            info!(jobs = ?cancelled, "[handover] cancelled in-flight leader jobs");
+        }
+        cancelled
+    }
+
+    /// Blue-green `SIGUSR1` step 2: bounded wait (`MUST_FINISH_WAIT = 15s`) for in-flight
+    /// must-finish leader runs to finish cleanly before releasing the lock.
+    pub async fn wait_must_finish_jobs(&self, timeout: Duration) -> (bool, Vec<&'static str>) {
+        let finished = self.jobs.wait_must_finish(timeout).await;
+        let running = if finished {
+            Vec::new()
+        } else {
+            self.jobs.must_finish_running()
+        };
+        (finished, running)
+    }
+
+    /// Blue-green `SIGUSR1` step 3: transition role to `Draining`, demote cluster relays, and
+    /// close all active panel SSE streams and terminal WebSockets (`1001`).
+    pub fn finish_handover_demote(&self) {
+        self.role.set_role(Vm2Role::Draining);
         self.cluster.set_leader(false);
         self.cluster.demote_relays(false);
         self.panel_state.streams.close_all();
         self.gemini_terminal.close();
         info!(
-            cancelled_jobs = ?cancelled,
             "Rust control plane demoted for blue-green handover (SSE + terminal WS closed 1001, relays demoted)"
         );
     }
 
+    /// Blue-green `SIGUSR1` demotion (compat wrapper chaining stop -> wait -> finish).
+    pub async fn begin_handover_demote(&self, timeout: Duration) {
+        let _ = self.stop_leader_jobs_for_handover();
+        let _ = self.wait_must_finish_jobs(timeout).await;
+        self.finish_handover_demote();
+    }
+
     /// Blue-green `SIGUSR2` promotion (Standby → Leader):
-    /// 1. Flip `RoleCell` and panel lifecycle to `Leader`.
+    /// 1. Enter overlap mode, flip `RoleCell` and panel lifecycle to `Leader`.
     /// 2. Promote cluster relays (`promote_to_leader`).
-    /// 3. Leader-only jobs resume automatically on `RoleCell` notification.
+    /// 3. Reload settings_kv and let Leader-only jobs resume automatically on `RoleCell` notification.
     pub async fn promote_to_leader(&self) {
+        self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
         self.cluster.set_leader(true);
@@ -1982,6 +2055,36 @@ impl ControlPlaneRuntime {
             }
         }
         info!("Rust control plane promoted to Leader (relays & Leader jobs active)");
+    }
+
+    /// Keys queued during blue/green overlap (`RoleCell::deferred_keys` + cluster deferred gates).
+    pub fn deferred_keys(&self) -> Vec<String> {
+        let mut keys = self.role.deferred_keys();
+        for id in self.cluster.deferred_gate_ids() {
+            let k = format!("gate:{id}");
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        keys
+    }
+
+    /// Leave blue/green overlap and run all deferred tasks & deferred cluster gates.
+    pub async fn mark_exclusive_pass(&self) -> Vec<String> {
+        let done = self.role.mark_exclusive().await;
+        self.cluster.run_deferred_gates().await;
+        done
+    }
+
+    /// Prewarm cluster SSH links with a bounded wait (used by both standby warm-up and
+    /// `KIN_CLUSTER_READY_WAIT_MS` leader boot readiness).
+    pub async fn wait_cluster_ready(&self, wait: Duration) -> Value {
+        if let Err(e) = self.cluster.prewarm_links().await {
+            warn!(error = %e, "cluster prewarm_links reported error");
+        }
+        let poll = Duration::from_millis(crate::cluster_ready::POLL_MS);
+        let (ready, total) = self.cluster.prewarm_ready(wait, poll).await;
+        json!({ "ready": ready, "total": total })
     }
 
     /// Graceful `SIGTERM` / `SIGINT` shutdown.

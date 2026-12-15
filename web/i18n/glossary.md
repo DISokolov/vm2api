@@ -1,0 +1,64 @@
+# Глоссарий переводов UI
+
+| zh | en | ru | comment |
+|---|---|---|---|
+| 槽 / 槽位 | slot | слот | Место под аккаунт в VM/контейнере |
+| 号池 / 账号池 | account pool | пул аккаунтов | |
+| 席位 | seat | место | |
+| 执行位 | execution slot | слот выполнения | |
+| 节点 | node | узел | Узел кластера |
+| 实例 | instance | экземпляр | |
+| 宿主机 / 宿主 | host | хост | |
+| 凭证 | credentials | учётные данные | |
+| 调度 | scheduling | планирование | 不可调度 → unschedulable / исключить из планирования |
+| 上游 | upstream | upstream | В ru не переводится |
+| 代理 | proxy | прокси | В контексте Claude Code (/Users, /home) — agent / агент |
+| 出口 | egress | выход | Привязанный к аккаунту egress-прокси |
+| 直连 | direct | напрямую / прямой | API 直连 → Direct API / Прямой API |
+| 渠道 | channel | канал | Канал загрузки (CF R2 / GitHub) |
+| 密钥 | key | ключ | API 密钥 → API key / API-ключ |
+| 用量 | usage | расход | |
+| 已用 | used | использовано | |
+| 额度 / 配额 | quota | квота | |
+| 窗口 | window | окно | 5h / 7d окна квоты; 空闲窗口 → idle window / окно простоя |
+| 重置 | reset | сброс | |
+| 闸 / 闸门 | gate | ограничитель | Локальный мягкий лимит использования |
+| 闸线 | gate threshold | порог | 5h 闸线 → 5h gate threshold / Порог 5h |
+| 限制 / 上限 | limit | лимит | |
+| 受限 | limited | ограничено | |
+| 冷却 | cooldown | охлаждение | |
+| 熔断 | circuit breaker | автоотключение | |
+| 429 下沉 | 429 demotion | понижение после 429 | Аккаунт уходит в конец очереди после 429 |
+| 粘性 | stickiness / sticky | привязка | Привязка сессии к аккаунту |
+| 会话 | session | сессия | |
+| 排队 | queued | в очереди | |
+| 并发 | concurrency | параллельность | |
+| 续热 / 预热 | keep-warm / warm-up | автоподогрев / прогрев | |
+| 内核 | kernel | ядро | Имена вроде crag-kernel, codex-kernel не переводятся |
+| 核心提示词 | core prompt | основной промпт | |
+| 提示词 | prompt | промпт | |
+| 注入 | injection | инъекция | 0注入 → Zero injection / Без инъекций |
+| 直通 / 透传 | passthrough / passed through | прямая передача / передаётся как есть | |
+| 计费头 | billing header | заголовок биллинга | |
+| 按量计费 | pay-as-you-go | оплата по факту | |
+| 授权 (CRAG) | license | лицензия | В контексте Claude Code / OAuth — authorization / авторизация |
+| 授权名额 | license seats | лицензионные места | |
+| 授权额度 | license quota | лицензионная квота | |
+| 兑换 | redeem | активировать | |
+| 兑换码 | redemption code | код активации | |
+| 订阅码 | subscription code | код подписки | |
+| 回收 | reclaim | возврат | Возврат квоты / слотов |
+| 签名载荷 | signed payload | подписанный пакет | |
+| 载荷 (Debug) | payload | размер данных | Debug 载荷上限 → Debug payload limit |
+| 卡 / 重置卡 | card / reset card | карта / карта сброса | 5 小时卡, Fable 卡, 全量卡 |
+| 积分 | credits | кредиты | |
+| 探测 / 检测 | probe / check | проверка | |
+| 告警 | alert | оповещение | |
+| 预警 | advance warning | предупреждение | |
+| 拒答 | refusal | отказ | |
+| 封号 | ban | бан | |
+| 遥测 | telemetry | телеметрия | |
+| 初装 | initial setup | первичная настройка | |
+| 控制面 | control plane | плоскость управления | |
+| 台 | machines | машин | Счётное слово для хостов/VM |
+| 默认 | default | по умолчанию | |

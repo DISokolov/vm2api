@@ -11,9 +11,9 @@
 #   4. 已在 PostgreSQL 运行的部署：升级控制面与镜像并保持现有数据库配置。
 #
 # 用法：
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash -s -- --database-url "postgresql://..."
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash -s -- --dry-run
+#   curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install-pg.sh | sudo bash
+#   curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install-pg.sh | sudo bash -s -- --database-url "postgresql://..."
+#   curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install-pg.sh | sudo bash -s -- --dry-run
 #   sudo bash /opt/vm2api/deploy/install-pg.sh --rollback
 #
 set -euo pipefail
@@ -23,7 +23,7 @@ if [ -z "${BASH_VERSION:-}" ]; then
   exit 1
 fi
 
-GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
+GITHUB_REPO="${VM2API_GITHUB_REPO:-DISokolov/vm2api}"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
 ACTION="auto"
 PASS_ARGS=()

@@ -44,9 +44,9 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-pub const GITHUB_REPO: &str = "dofastted/vm2api";
+pub const GITHUB_REPO: &str = "DISokolov/vm2api";
 pub const INSTALL_SCRIPT_URL: &str =
-    "https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh";
+    "https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh";
 pub const PG_ONLY_MIN_VERSION: &str = "2.0.0";
 pub const SQLITE_LAST_TAG: &str = "v1.5.160";
 

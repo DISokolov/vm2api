@@ -259,9 +259,9 @@ fail_sqlite_retired() {
   echo "vm2api: ERROR: $1" >&2
   echo "vm2api: SQLite runtime was removed in v2.0.0. Choose one of the following options:" >&2
   echo "  1) Migrate to PostgreSQL 18 + Redis 8 (recommended):" >&2
-  echo "     curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg" >&2
+  echo "     curl -fsSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg" >&2
   echo "  2) Stay pinned on the last SQLite release (SQLITE_LAST_TAG):" >&2
-  echo "     curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
+  echo "     curl -fsSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
   exit 78
 }
 

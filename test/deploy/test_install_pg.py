@@ -324,7 +324,7 @@ class SourceUpgradeStateTests(unittest.TestCase):
         self.git(self.remote, "tag", "v1.2.7")
         self.git(self.remote, "checkout", "production")
         self.git(self.base, "clone", "-q", str(self.remote), str(self.root))
-        self.git(self.root, "config", f"url.{self.remote}.insteadOf", "https://github.com/dofastted/vm2api.git")
+        self.git(self.root, "config", f"url.{self.remote}.insteadOf", "https://github.com/DISokolov/vm2api.git")
         (self.root / ".env").write_text("KEEP=operator\n")
         self.trace = self.base / "compose.log"
         self.scratch = self.base / "snapshots"
@@ -368,7 +368,7 @@ compose() {
 """ + body,
             {
                 "TEST_INSTALL_DIR": str(self.root), "TEST_COMPOSE_LOG": str(self.trace),
-                "TMPDIR": str(self.scratch), "VM2API_GITHUB_REPO": "dofastted/vm2api",
+                "TMPDIR": str(self.scratch), "VM2API_GITHUB_REPO": "DISokolov/vm2api",
                 **env,
             },
         )

@@ -57,8 +57,8 @@ SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
 if [ -f "$DATA_DIR/kin.db" ] && ! env_has_pg_config && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION"; then
   echo "Refusing in-panel upgrade to $TAG on unmigrated SQLite ($DATA_DIR/kin.db)." >&2
   echo "Target $TAG requires PostgreSQL 18 + Redis 8. Run on the host instead:" >&2
-  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version $TAG" >&2
-  echo "  Keep SQLite ($SQLITE_LAST_TAG): curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
+  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version $TAG" >&2
+  echo "  Keep SQLite ($SQLITE_LAST_TAG): curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
   exit 78
 fi
 
@@ -273,7 +273,7 @@ if [ -e .git ]; then
   # Resolve the requested upstream tag without replacing same-named local tags.
   # Use the install's own remote (mirrors and forks); fall back to the official repository only without one.
   SOURCE_REMOTE=$(git remote get-url origin 2>/dev/null || true)
-  [ -n "$SOURCE_REMOTE" ] || SOURCE_REMOTE=https://github.com/dofastted/vm2api.git
+  [ -n "$SOURCE_REMOTE" ] || SOURCE_REMOTE=https://github.com/DISokolov/vm2api.git
   git fetch --no-tags "$SOURCE_REMOTE" "refs/tags/$TAG"
   SOURCE_TARGET=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
   if ! git diff --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json ||

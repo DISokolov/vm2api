@@ -156,9 +156,9 @@ exec ${realGit} "$@"
       if (originRemote) {
         // A mirror install: the official URL is unreachable and only `origin` works.
         await git('remote', 'add', 'origin', root)
-        await git('config', 'url./nonexistent/.insteadOf', 'https://github.com/dofastted/vm2api.git')
+        await git('config', 'url./nonexistent/.insteadOf', 'https://github.com/DISokolov/vm2api.git')
       } else {
-        await git('config', 'url.' + root + '.insteadOf', 'https://github.com/dofastted/vm2api.git')
+        await git('config', 'url.' + root + '.insteadOf', 'https://github.com/DISokolov/vm2api.git')
       }
       fs.writeFileSync(path.join(root, '.gitignore'), 'operator.conf\n')
       fs.writeFileSync(path.join(root, '.dockerignore'), '*.md\n')

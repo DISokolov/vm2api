@@ -18,7 +18,8 @@ const execFileAsync = promisify(execFile)
 const UPGRADE_SCRIPT = fs.readFileSync(path.join(MODULE_PROJECT, 'scripts', 'panel-upgrade.sh'), 'utf8')
 
 export const GITHUB_REPO = 'dofastted/vm2api'
-export const INSTALL_SCRIPT_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh`
+export const PANEL_REPO = 'DISokolov/vm2api'
+export const INSTALL_SCRIPT_URL = `https://raw.githubusercontent.com/${PANEL_REPO}/main/deploy/install.sh`
 export const DOCKER_SOCK = '/var/run/docker.sock'
 export const PG_ONLY_MIN_VERSION = '2.0.0'
 export const SQLITE_LAST_TAG = 'v1.5.160'
@@ -255,7 +256,7 @@ export function publicRelease(payload) {
     version,
     tag: normalizeTag(version),
     name: payload.name || `vm2api ${version}`,
-    html_url: payload.html_url || `https://github.com/${GITHUB_REPO}/releases/tag/${normalizeTag(version)}`,
+    html_url: payload.html_url || `https://github.com/${PANEL_REPO}/releases/tag/${normalizeTag(version)}`,
     published_at: payload.published_at || payload.created_at || null,
     notes: String(payload.body || '').trim(),
   }
@@ -276,7 +277,7 @@ export async function fetchLatestRelease({
     return { release: releaseCache.value, error: 'fetch_unavailable', cached: false }
   }
   try {
-    const res = await fetchImpl(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+    const res = await fetchImpl(`https://api.github.com/repos/${PANEL_REPO}/releases/latest`, {
       headers: githubHeaders(),
       signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     })
@@ -340,7 +341,7 @@ export async function buildUpdateStatus({
     latest_tag: latest ? normalizeTag(latest) : null,
     update_available: updateAvailable,
     check_status: latest ? 'ok' : 'failed',
-    html_url: remote.release?.html_url || `https://github.com/${GITHUB_REPO}/releases`,
+    html_url: remote.release?.html_url || `https://github.com/${PANEL_REPO}/releases`,
     published_at: remote.release?.published_at || null,
     name: remote.release?.name || null,
     notes: remote.release?.notes || newer[0]?.title || '',
@@ -356,7 +357,7 @@ export async function buildUpdateStatus({
     migrate_pg_command: migratePgUpgradeCommand(updateAvailable ? latest : ''),
     keep_sqlite_command: keepSqliteUpgradeCommand(),
     check_command: `sudo bash ${hostRoot(root)}/deploy/install.sh check`,
-    repo: GITHUB_REPO,
+    repo: PANEL_REPO,
     source_error: remote.error,
     ...(upgrade ? { upgrade } : {}),
   }

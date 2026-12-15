@@ -41,7 +41,7 @@ ok() { echo -e "${GREEN}[成功]${NC} $*"; }
 warn() { echo -e "${YELLOW}[警告]${NC} $*"; }
 err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
-GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
+GITHUB_REPO="${VM2API_GITHUB_REPO:-DISokolov/vm2api}"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
 DEPLOY_MODE="auto"        # auto | docker | systemd
 PG_RUNTIME="auto"         # auto | docker | native

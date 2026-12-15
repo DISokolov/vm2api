@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { I18N_DIR, LANGS, LOCALES_DIR, WEB_DIR, listSourceFiles, loadConfig, readTitle, scanLogicKeys } from './project.ts'
+import { I18N_DIR, LANGS, LOCALES_DIR, WEB_DIR, listSourceFiles, loadConfig, readTitle, scanLogic } from './project.ts'
 import { analyze } from './transform.ts'
 
 type Dictionary = Record<string, string>
@@ -20,14 +20,15 @@ function writeDictionary(lang: string, dict: Dictionary): void {
 
 const files = listSourceFiles()
 const config = loadConfig()
-const logicKeys = scanLogicKeys(files)
+const logic = scanLogic(files)
 
 const used = new Map<string, string>()
 const skipped = new Map<string, string>()
 for (const file of files) {
   const rel = path.relative(WEB_DIR, file).replace(/\\/g, '/')
   const result = analyze(fs.readFileSync(file, 'utf8'), file, {
-    logicKeys,
+    logicKeys: logic.keys,
+    logicNames: logic.names,
     exclude: config.exclude,
     allow: config.allow,
   })
@@ -54,7 +55,12 @@ for (const lang of LANGS) {
     if (!(key in dict)) dict[key] = ''
     if (!dict[key]) missing++
   }
-  const obsolete = Object.keys(dict).filter((key) => !used.has(key)).length
+  let obsolete = 0
+  for (const key of Object.keys(dict)) {
+    if (used.has(key)) continue
+    if (dict[key]) obsolete++
+    else delete dict[key]
+  }
   writeDictionary(lang, dict)
   process.stdout.write(`${lang}: translated ${used.size - missing}, missing ${missing}, obsolete ${obsolete}\n`)
 }

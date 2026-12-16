@@ -81,14 +81,15 @@ _ACP_STATUS_PASSTHROUGH_KEYS = (
 
 
 def _load_min_agy_version():
-    spec_path = ROOT / "src/config/agy-acp-spec.json"
-    try:
-        data = json.loads(spec_path.read_text(encoding="utf-8"))
-        val = data.get("min_agy_version") if isinstance(data, dict) else None
-        if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
-            return val.strip()
-    except (OSError, ValueError):
-        pass
+    for rel in ("config/agy-acp-spec.json", "src/config/agy-acp-spec.json"):
+        spec_path = ROOT / rel
+        try:
+            data = json.loads(spec_path.read_text(encoding="utf-8"))
+            val = data.get("min_agy_version") if isinstance(data, dict) else None
+            if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
+                return val.strip()
+        except (OSError, ValueError):
+            continue
     return DEFAULT_MIN_AGY_VERSION
 
 
@@ -515,7 +516,7 @@ DEFAULT_RUNTIME_POLICY = {
     "max_queue": 32,
     "queue_timeout_ms": 10000,
     "timeout_ms": 0,
-    "first_byte_timeout_ms": 90000,
+    "first_byte_timeout_ms": 180000,
     "idle_timeout_ms": 180000,
     "mcp_tool_timeout_ms": 1800000,
     "circuit_failure_threshold": 0,
@@ -7900,10 +7901,13 @@ class Host:
         )
         for name in members:
             check_root_owned(source / name)
+        installer = ROOT / "legacy/scripts/install-gemini-payload.mjs"
+        if not installer.exists():
+            installer = ROOT / "scripts/install-gemini-payload.mjs"
         output = subprocess.run(
             [
                 "node",
-                str(ROOT / "scripts/install-gemini-payload.mjs"),
+                str(installer),
                 "--source",
                 str(source),
                 "--public-key",
@@ -15294,15 +15298,21 @@ def main():
         raise SystemExit("Gemini host paths must be absolute")
     check_root_owned(args.state.parent)
     args.state.mkdir(mode=0o711, exist_ok=True)
+    installer_script = ROOT / "legacy/scripts/install-gemini-payload.mjs"
+    if not installer_script.exists():
+        installer_script = ROOT / "scripts/install-gemini-payload.mjs"
+    payload_module = ROOT / "legacy/node/src/lib/gemini/payload.mjs"
+    if not payload_module.exists():
+        payload_module = ROOT / "src/lib/gemini/payload.mjs"
     for entry in (
         ROOT,
         Path(__file__),
         ROOT / "scripts/gemini-host-egress.sh",
-        ROOT / "scripts/install-gemini-payload.mjs",
+        installer_script,
         ROOT / "scripts/gemini_host_account.py",
         INFERENCE_MODULE,
         NATIVE_MODULE,
-        ROOT / "src/lib/gemini/payload.mjs",
+        payload_module,
         args.state,
         args.socket.parent,
     ):

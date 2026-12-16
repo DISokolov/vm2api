@@ -78,14 +78,17 @@ export function HealthDonut({
 }
 
 export const HEALTH_SEGMENTS = [
-  { key: 'available', label: '可用', color: 'var(--status-ok)' },
-  { key: 'unavailable', label: '不可用', color: 'var(--status-bad)' },
+  { key: 'available', color: 'var(--status-ok)' },
+  { key: 'unavailable', color: 'var(--status-bad)' },
 ] as const
 
-export type HealthBuckets = Record<
-  (typeof HEALTH_SEGMENTS)[number]['key'],
-  number
->
+type HealthSegmentKey = (typeof HEALTH_SEGMENTS)[number]['key']
+
+function segmentTitle(key: HealthSegmentKey, n: number): string {
+  return key === 'available' ? `可用 ${n}` : `不可用 ${n}`
+}
+
+export type HealthBuckets = Record<HealthSegmentKey, number>
 
 /** 分段健康条。对齐 index.html 的 `healthBar(buckets, total)`。 */
 export function HealthBar({
@@ -102,7 +105,7 @@ export function HealthBar({
         segs.map((s) => (
           <i
             key={s.key}
-            title={`${s.label} ${buckets[s.key]}`}
+            title={segmentTitle(s.key, buckets[s.key])}
             style={{
               flex: `${buckets[s.key]} 1 0`,
               minWidth: 6,
@@ -125,24 +128,28 @@ export function HealthBar({
 export function HealthLegend({ buckets }: { buckets: HealthBuckets }) {
   return (
     <div className='flex flex-wrap gap-x-4 gap-y-1.5'>
-      {HEALTH_SEGMENTS.map((s) => (
-        <span
-          key={s.key}
-          className={cn(
-            'flex items-center gap-1.5 text-[11.5px] text-muted-foreground',
-            buckets[s.key] === 0 && 'opacity-40'
-          )}
-        >
-          <span
-            className='block size-1.5 shrink-0 rounded-full'
-            style={{ background: s.color }}
-          />
+      {HEALTH_SEGMENTS.map((s) => {
+        const count = (
           <b className='text-[13px] font-semibold text-foreground tabular-nums'>
             {buckets[s.key]}
           </b>
-          {s.label}
-        </span>
-      ))}
+        )
+        return (
+          <span
+            key={s.key}
+            className={cn(
+              'flex items-center gap-1.5 text-[11.5px] text-muted-foreground',
+              buckets[s.key] === 0 && 'opacity-40'
+            )}
+          >
+            <span
+              className='block size-1.5 shrink-0 rounded-full'
+              style={{ background: s.color }}
+            />
+            {s.key === 'available' ? <>{count}可用</> : <>{count}不可用</>}
+          </span>
+        )
+      })}
     </div>
   )
 }

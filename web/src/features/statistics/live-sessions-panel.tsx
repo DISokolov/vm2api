@@ -132,7 +132,7 @@ export function LiveSessionsPanel({ className }: { className?: string }) {
                       NAME_COLOR[status.label]
                     )}
                   >
-                    {session.userName || session.keyName || '未知'}
+                    {session.userName || session.keyName || '未知用户'}
                   </span>
                   <span className='mx-1 flex-1 border-b border-dashed border-border/50 dark:border-white/10' />
                   <Tooltip>

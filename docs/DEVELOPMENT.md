@@ -1,6 +1,6 @@
 # 开发流程
 
-一页说清分支、工作树、验证与发版。CI 细节以 [`.github/workflows/`](../.github/workflows/) 为准，测试命令见 [README「开发验证与 CI」](../README.md#开发验证与-ci)。
+一页说清分支、工作树、验证与发版。CI 细节以 [`.github/workflows/`](../.github/workflows/) 为准，测试命令见 [README「开发验证与 CI」](../README.zh-CN.md#开发验证与-ci)。
 
 ## 分支
 

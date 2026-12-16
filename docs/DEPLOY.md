@@ -693,4 +693,4 @@ curl -sS -X POST http://127.0.0.1:8787/api/panel/wrap-cli/sync \
 
 ---
 
-交流见仓库 [README](../README.md)。
+问题反馈见 [README](../README.zh-CN.md#-问题反馈)。

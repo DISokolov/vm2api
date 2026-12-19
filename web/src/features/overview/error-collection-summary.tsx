@@ -1,7 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import type { ErrorCollection } from '@/types/panel-logs'
 import { fmtNum } from '@/lib/format'
-import { ERROR_CLASS_META, resolveMutedClasses } from '@/lib/log-mute'
+import { resolveMutedClasses } from '@/lib/log-mute'
 import { ERROR_CLASS_TONE } from '@/lib/log-tone'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/empty-state'
@@ -60,29 +60,26 @@ export function ErrorCollectionSummary({
         ) : (
           <div className='flex flex-wrap gap-2'>
             {visible.length ? (
-              visible.map((c) => {
-                const label = ERROR_CLASS_META[c.id]?.label ?? c.label
-                return (
-                  <Link
-                    key={c.id}
-                    to='/logs'
-                    search={{ error_class: c.id, kind: 'error' }}
-                    className='inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs transition-opacity hover:opacity-80'
-                    style={toneStyle(c.id)}
-                    title={`只看${label}`}
-                  >
-                    <b className='font-semibold'>{label}</b>
-                    <span className='tabular-nums'>{fmtNum(c.count)}</span>
-                    <em className='text-[10px] not-italic opacity-70'>
-                      {c.owner === 'provider'
-                        ? '上游'
-                        : c.owner === 'client'
-                          ? '客户端'
-                          : '平台'}
-                    </em>
-                  </Link>
-                )
-              })
+              visible.map((c) => (
+                <Link
+                  key={c.id}
+                  to='/logs'
+                  search={{ error_class: c.id, kind: 'error' }}
+                  className='inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs transition-opacity hover:opacity-80'
+                  style={toneStyle(c.id)}
+                  title={`只看${c.label}`}
+                >
+                  <b className='font-semibold'>{c.label}</b>
+                  <span className='tabular-nums'>{fmtNum(c.count)}</span>
+                  <em className='text-[10px] not-italic opacity-70'>
+                    {c.owner === 'provider'
+                      ? '上游'
+                      : c.owner === 'client'
+                        ? '客户端'
+                        : '平台'}
+                  </em>
+                </Link>
+              ))
             ) : (
               <span className='text-xs text-muted-foreground'>
                 本摘要中的错误均来自已屏蔽的错误类

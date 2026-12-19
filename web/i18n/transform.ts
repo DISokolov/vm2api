@@ -3,6 +3,11 @@ import ts from 'typescript'
 export const TR_FN = '__vm2tr'
 export const TRX_FN = '__vm2trx'
 export const RUNTIME_ID = 'virtual:vm2-i18n'
+export const SWITCH_ID = 'virtual:vm2-i18n-switch'
+
+const SWITCH_TAG = 'Vm2LanguageSwitch'
+const THEME_TAG = 'ThemeSwitch'
+const THEME_MODULE = '@/components/theme-switch'
 
 const HAN = /\p{Script=Han}/u
 
@@ -80,6 +85,9 @@ export type Analysis = {
   logicKeys: Set<string>
   logicNames: Set<string>
   skipped: Occurrence[]
+  forced: Set<string>
+  wrapped: Set<string>
+  injected: number
 }
 
 export type Options = {
@@ -87,6 +95,9 @@ export type Options = {
   logicNames?: ReadonlySet<string>
   exclude?: ReadonlySet<string>
   allow?: ReadonlySet<string>
+  fileAllow?: ReadonlySet<string>
+  runtime?: ReadonlySet<string>
+  languageSwitch?: boolean
 }
 
 export function hasHan(text: string): boolean {
@@ -324,7 +335,38 @@ function isRunMember(node: ts.JsxChild): boolean {
   return false
 }
 
-function isLocalSkip(node: ts.Node): boolean {
+function importsNamed(source: ts.SourceFile, name: string, from: string): boolean {
+  return source.statements.some((statement) => {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) return false
+    if (statement.moduleSpecifier.text !== from) return false
+    const bindings = statement.importClause?.namedBindings
+    return (
+      !!bindings &&
+      ts.isNamedImports(bindings) &&
+      bindings.elements.some((element) => element.name.text === name && !element.propertyName)
+    )
+  })
+}
+
+function isValueRead(node: ts.Node): boolean {
+  const parent = node.parent
+  if (!parent) return false
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === node) return false
+  if (ts.isElementAccessExpression(parent) && parent.expression === node) return false
+  if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === node) return false
+  if (ts.isShorthandPropertyAssignment(parent)) return false
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.left === node &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+  ) {
+    return false
+  }
+  return !isLogicRef(node)
+}
+
+function isLocalSkip(node: ts.Node, keepProperty = false): boolean {
   const self = unwrap(node)
   const parent = self.parent
   if (!parent) return true
@@ -340,6 +382,7 @@ function isLocalSkip(node: ts.Node): boolean {
     return true
   }
   if (
+    !keepProperty &&
     ts.isPropertyAssignment(parent) &&
     parent.initializer === self &&
     ts.isIdentifier(parent.name) &&
@@ -426,27 +469,39 @@ export function analyze(code: string, fileName: string, options: Options = {}): 
   const globalNames = options.logicNames ?? new Set<string>()
   const exclude = options.exclude ?? new Set<string>()
   const allow = options.allow ?? new Set<string>()
+  const fileAllow = options.fileAllow ?? new Set<string>()
+  const runtime = options.runtime ?? new Set<string>()
+  const forced = new Set<string>()
+  const wrapped = new Set<string>()
+  let injected = 0
 
   const lineOf = (pos: number) => source.getLineAndCharacterOfPosition(pos).line + 1
   const filePath = fileName.replace(/\\/g, '/').toLowerCase()
   const imported = importedNames(source)
   const scoped = (name: string) => `${filePath}#${name}`
+  const injectSwitch = !!options.languageSwitch && importsNamed(source, THEME_TAG, THEME_MODULE)
 
   const accept = (node: ts.Node, key: string): boolean => {
     if (!hasHan(key)) return false
+    const isForced = fileAllow.has(key)
     const owner = declarationOwner(node)
     const ownerIsLogic =
       owner !== undefined &&
       (globalNames.has(scoped(owner.name)) || (owner.exported && globalNames.has(owner.name)))
-    if (isLogicContext(node) || ownerIsLogic) {
+    if (isLogicContext(node) || (ownerIsLogic && !isForced)) {
       logicKeys.add(key)
       skipped.push({ key, line: lineOf(node.getStart(source)) })
       return false
     }
-    if (isLocalSkip(node) || exclude.has(key) || (globalLogic.has(key) && !allow.has(key))) {
+    if (
+      isLocalSkip(node, isForced) ||
+      exclude.has(key) ||
+      (globalLogic.has(key) && !allow.has(key) && !isForced)
+    ) {
       skipped.push({ key, line: lineOf(node.getStart(source)) })
       return false
     }
+    if (isForced) forced.add(key)
     keys.push({ key, line: lineOf(node.getStart(source)) })
     return true
   }
@@ -533,6 +588,22 @@ export function analyze(code: string, fileName: string, options: Options = {}): 
         const base = name.split('.')[0]
         logicNames.add(imported.has(base) ? name : scoped(name))
       }
+      const text = node.getText(source)
+      if (runtime.has(text) && isValueRead(node)) {
+        wrapped.add(text)
+        edits.push({ start: node.getStart(source), end: node.getEnd(), text: `${TR_FN}(${text})` })
+        return
+      }
+    }
+
+    if (injectSwitch && ts.isJsxSelfClosingElement(node) && node.tagName.getText(source) === THEME_TAG) {
+      injected++
+      edits.push({
+        start: node.getStart(source),
+        end: node.getEnd(),
+        text: `<span className='inline-flex items-center gap-1'><${SWITCH_TAG} />${node.getText(source)}</span>`,
+      })
+      return
     }
 
     if (ts.isJsxElement(node)) {
@@ -598,7 +669,7 @@ export function analyze(code: string, fileName: string, options: Options = {}): 
   }
 
   visit(source)
-  return { edits, keys, logicKeys, logicNames, skipped }
+  return { edits, keys, logicKeys, logicNames, skipped, forced, wrapped, injected }
 }
 
 export function applyEdits(code: string, edits: Edit[]): string {
@@ -616,7 +687,10 @@ export function transformSource(code: string, fileName: string, options: Options
   const analysis = analyze(code, fileName, options)
   if (analysis.edits.length === 0) return { code: null, analysis }
   const body = applyEdits(code, analysis.edits)
-  const header = `import { ${TR_FN}, ${TRX_FN} } from ${JSON.stringify(RUNTIME_ID)};`
+  let header = `import { ${TR_FN}, ${TRX_FN} } from ${JSON.stringify(RUNTIME_ID)};`
+  if (analysis.injected > 0) {
+    header += `import { LanguageSwitch as ${SWITCH_TAG} } from ${JSON.stringify(SWITCH_ID)};`
+  }
   return { code: header + body, analysis }
 }
 

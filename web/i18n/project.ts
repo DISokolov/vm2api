@@ -9,14 +9,46 @@ export const SRC_DIR = path.join(WEB_DIR, 'src')
 export const LOCALES_DIR = path.join(I18N_DIR, 'locales')
 export const LANGS = ['en', 'ru'] as const
 
-export type Config = { exclude: Set<string>; allow: Set<string> }
+export type FileRule = { allow: Set<string>; runtime: Set<string> }
+
+export type Config = { exclude: Set<string>; allow: Set<string>; files: Map<string, FileRule> }
+
+type RawFileRule = { allow?: string[]; runtime?: string[] }
 
 export function loadConfig(): Config {
   const raw = JSON.parse(fs.readFileSync(path.join(I18N_DIR, 'config.json'), 'utf8')) as {
     exclude?: string[]
     allow?: string[]
+    files?: Record<string, RawFileRule>
   }
-  return { exclude: new Set(raw.exclude ?? []), allow: new Set(raw.allow ?? []) }
+  const files = new Map<string, FileRule>()
+  for (const [file, rule] of Object.entries(raw.files ?? {})) {
+    files.set(file, { allow: new Set(rule.allow ?? []), runtime: new Set(rule.runtime ?? []) })
+  }
+  return { exclude: new Set(raw.exclude ?? []), allow: new Set(raw.allow ?? []), files }
+}
+
+export function relativeToWeb(file: string): string {
+  return path.relative(WEB_DIR, file).replace(/\\/g, '/')
+}
+
+export type RuleUsage = Map<string, { allow: Set<string>; runtime: Set<string> }>
+
+export function recordUsage(usage: RuleUsage, rel: string, forced: Iterable<string>, wrapped: Iterable<string>): void {
+  const entry = usage.get(rel) ?? { allow: new Set<string>(), runtime: new Set<string>() }
+  for (const key of forced) entry.allow.add(key)
+  for (const expr of wrapped) entry.runtime.add(expr)
+  usage.set(rel, entry)
+}
+
+export function deadRules(config: Config, usage: RuleUsage): string[] {
+  const dead: string[] = []
+  for (const [file, rule] of config.files) {
+    const used = usage.get(file)
+    for (const key of rule.allow) if (!used?.allow.has(key)) dead.push(`${file}: allow ${JSON.stringify(key)}`)
+    for (const expr of rule.runtime) if (!used?.runtime.has(expr)) dead.push(`${file}: runtime ${expr}`)
+  }
+  return dead
 }
 
 export function listSourceFiles(dir: string = SRC_DIR): string[] {

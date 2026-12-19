@@ -1,6 +1,18 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { I18N_DIR, LANGS, LOCALES_DIR, WEB_DIR, listSourceFiles, loadConfig, readTitle, scanLogic } from './project.ts'
+import {
+  I18N_DIR,
+  LANGS,
+  LOCALES_DIR,
+  type RuleUsage,
+  deadRules,
+  listSourceFiles,
+  loadConfig,
+  readTitle,
+  recordUsage,
+  relativeToWeb,
+  scanLogic,
+} from './project.ts'
 import { analyze } from './transform.ts'
 
 type Dictionary = Record<string, string>
@@ -24,14 +36,19 @@ const logic = scanLogic(files)
 
 const used = new Map<string, string>()
 const skipped = new Map<string, string>()
+const usage: RuleUsage = new Map()
 for (const file of files) {
-  const rel = path.relative(WEB_DIR, file).replace(/\\/g, '/')
+  const rel = relativeToWeb(file)
+  const rule = config.files.get(rel)
   const result = analyze(fs.readFileSync(file, 'utf8'), file, {
     logicKeys: logic.keys,
     logicNames: logic.names,
     exclude: config.exclude,
     allow: config.allow,
+    fileAllow: rule?.allow,
+    runtime: rule?.runtime,
   })
+  recordUsage(usage, rel, result.forced, result.wrapped)
   for (const { key, line } of result.keys) if (!used.has(key)) used.set(key, `${rel}:${line}`)
   for (const { key, line } of result.skipped) if (!skipped.has(key)) skipped.set(key, `${rel}:${line}`)
 }
@@ -64,3 +81,7 @@ for (const lang of LANGS) {
   writeDictionary(lang, dict)
   process.stdout.write(`${lang}: translated ${used.size - missing}, missing ${missing}, obsolete ${obsolete}\n`)
 }
+
+const dead = deadRules(config, usage)
+for (const rule of dead) process.stderr.write(`dead rule: ${rule}\n`)
+if (dead.length) process.exitCode = 1

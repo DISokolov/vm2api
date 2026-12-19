@@ -1,4 +1,21 @@
 {
   "exclude": [],
-  "allow": []
+  "allow": [],
+  "files": {
+    "src/features/overview/error-collection-summary.tsx": {
+      "runtime": ["c.label"]
+    },
+    "src/features/overview/health-gauge.tsx": {
+      "allow": ["可用", "不可用"]
+    },
+    "src/features/statistics/leaderboard-section.tsx": {
+      "allow": ["密钥"]
+    },
+    "src/features/statistics/live-sessions-panel.tsx": {
+      "allow": ["未知"]
+    },
+    "src/features/statistics/statistics-chart-card.tsx": {
+      "allow": ["密钥"]
+    }
+  }
 }

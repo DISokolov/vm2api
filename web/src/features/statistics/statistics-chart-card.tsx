@@ -34,11 +34,9 @@ const METRIC_TABS: { id: StatsMetric; label: string }[] = [
   { id: 'tokens', label: '总 Token 数' },
 ]
 
-const KEY_DIMENSION_LABEL = '密钥'
-
 const DIMENSION_LABELS: Record<StatsDimension, string> = {
   user: '用户',
-  key: KEY_DIMENSION_LABEL,
+  key: '密钥',
   model: '模型',
   vm: '槽位',
 }

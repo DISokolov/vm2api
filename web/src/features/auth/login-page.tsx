@@ -20,7 +20,6 @@ import { ThemeSwitch } from '@/components/theme-switch'
 import { onboardingQueryOptions } from '@/features/welcome/queries'
 import { meQueryOptions } from './queries'
 import { resolveSignInDestination } from './sign-in-destination'
-import { LanguageSwitch } from '../../../i18n/language-switch'
 
 const OTP_SLOTS = [0, 1, 2, 3, 4, 5]
 
@@ -161,10 +160,7 @@ export function LoginPage() {
           </span>
           <span className='text-sm font-semibold tracking-tight'>vm2api</span>
         </Link>
-        <div className='flex items-center gap-1'>
-          <LanguageSwitch />
-          <ThemeSwitch />
-        </div>
+        <ThemeSwitch />
       </header>
 
       <main className='relative flex flex-1 items-center justify-center px-6 pb-20'>

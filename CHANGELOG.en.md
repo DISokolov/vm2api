@@ -1,6 +1,15 @@
 # Changelog
 Entries before 2.0.215 are available in the Chinese [CHANGELOG.md](CHANGELOG.md).
 
+## 2.0.233 — 2026-12-19
+
+- **CRAG upgraded to 6.0.39 (bundles Claude Code 2.1.348 with pure in-memory SHM) and protocol baseline synced** (#4676): the default payload is pinned to `payload-2026.12.19-crag-6.0.39` (zero key rotation, with a built-in spec-fix gate), and the `advisor_redacted_result` capability is synced to `config/claude-code-spec.json`.
+- **Hardened protection against double injection of Claude Code system prompts across all versions and families** (#4677): fixed bypass via the `# Memory` code fence, missed 4-gram detection of rewrites with 90% word overlap, and leaks of VSCode / 1.x / 2.1.x / Cowork / Desktop (`local-agent`) framework prompts. `# Environment` is now surgically stripped from `messages[1]` while `# Language` / `# MCP Server Instructions` / `# Advisor Tool` / Skills are kept intact, and the wrong default effort for `opus-4-5` is removed.
+- **Fixed 400 errors from sanitizing the native Claude Code protocol** (#4670): fixed upstream 400 errors caused by empty system turns, dotted Claude model aliases and `between_tools` thinking sanitization.
+- **VM page: completed Rust business flow, OpenAI/Google session usage and automatic weights** (#4655): added the control plane's Rust VM business endpoints, session usage statistics and automatic weight calculation, with frontend and backend aligned.
+- **Fixed the full API key environment/account binding flow and optimized frontend list chunking** (#4674, #4664): fixed selecting environments and accounts and resolving models and routes when creating or editing an API key, and further trimmed frontend module dependencies and chunks of the Gemini and VM lists.
+- **Upgrade notes**: no new database migrations; smooth upgrade and blue-green switch without downtime are supported. The default CRAG payload is upgraded to `payload-2026.12.19-crag-6.0.39` (embedded Claude Code `2.1.348`, pure SHM); after upgrading the control plane, CRAG slot kernels can be rolled out with `restart_crag` without a cold restart.
+
 ## 2.0.232 — 2026-12-19
 
 - **Risk control no longer blocks multi-step tool loops as duplicate requests** (#4659): duplicate-request detection now fingerprints the full normalized conversation state (including tool calls/results, `previous_response_id` and attachments), so normal multi-step agent tool loops and multi-turn conversations are no longer blocked by mistake. Real high-frequency request flooding and retry loops are still blocked, and the master key and allowlisted keys are exempt.

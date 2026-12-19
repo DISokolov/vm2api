@@ -1,5 +1,5 @@
 {
-  "complete": ["overview", "statistics", "vm", "logs", "lifecycles", "import", "pools", "specs", "proxies", "keys"],
+  "complete": ["overview", "statistics", "vm", "logs", "lifecycles", "import", "pools", "specs", "proxies", "keys", "settings", "risk", "crag-subscription", "system", "wrap", "models", "cluster", "users", "plugins", "api", "database", "account", "billing", "anthropic", "index"],
   "exclude": [],
   "allow": [],
   "files": {

@@ -88,3 +88,7 @@
 | 思考强度 | reasoning effort | уровень рассуждения | |
 | 换新密钥 | rotate key | заменить ключ | |
 | 脱敏 | redaction | обезличивание | |
+| 硬正则 | blocking regexes | блокирующие регулярные выражения | |
+| 决策模型 | decision model | модель принятия решений | |
+| 拒答指纹 | refusal fingerprint | отпечаток отказа | |
+| 收割包装 | harvesting wrappers | обёртки для сбора данных | |

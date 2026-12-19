@@ -17,10 +17,12 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
+use scheduler_core::node_state::QuotaSample;
 use scheduler_proto::{NodeKey, UnrestRequest};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use vm2_hostports::credentials::HostCredentialsService;
@@ -145,6 +147,16 @@ pub struct OauthIngestOpts {
     pub active_calibration: bool,
     pub force_reconcile: bool,
     pub inflight: f64,
+    pub samples: [Option<QuotaSample>; 2],
+}
+
+impl OauthIngestOpts {
+    pub fn with_activity(mut self, engine: &SchedulerEngine, vm_id: &str, account: &str) -> Self {
+        let node = format!("claude_vm:{vm_id}");
+        self.inflight = f64::from(engine.node_inflight(&node));
+        self.samples = engine.node_quota_samples(&node, account);
+        self
+    }
 }
 
 /// What `ingestOAuthUsage` did besides updating the account row.
@@ -182,37 +194,50 @@ impl AccountQuotaBook {
         self.entries.lock().get(id).cloned()
     }
 
-    pub fn load(&self, acc: Map<String, Value>) {
+    /// Install `acc` as the hot row and return what is stored. Callers save full rows they read
+    /// earlier (probe metadata, tier, rebind, limits): any quota window the hot row observed after
+    /// that read (a passive header sample or an official probe landing in between) is carried
+    /// over instead of being reverted (#4016).
+    pub fn load(&self, mut acc: Map<String, Value>) -> Map<String, Value> {
         let Some(id) = acc
             .get("account_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
         else {
-            return;
+            return acc;
         };
         let used = window::parse_timestamp_ms(acc.get("last_used"))
             .or_else(|| window::parse_timestamp_ms(acc.get("last_used_at")));
         let mut map = self.entries.lock();
         if let Some(entry) = map.get(&id) {
             let mut g = entry.lock();
+            carry_newer_windows(&mut acc, &g.acc);
             g.acc = acc;
             if let Some(u) = used {
                 g.last_used_ms = Some(g.last_used_ms.map_or(u, |prev| prev.max(u)));
             }
+            g.acc.clone()
         } else {
             map.insert(
                 id,
                 Arc::new(Mutex::new(AccountEntry {
-                    acc,
+                    acc: acc.clone(),
                     last_used_ms: used,
                 })),
             );
+            acc
         }
     }
 
     pub fn account(&self, id: &str) -> Option<Map<String, Value>> {
         self.slot_lock(id).map(|e| e.lock().acc.clone())
+    }
+
+    /// Every loaded row (a snapshot copy).
+    pub fn accounts(&self) -> Vec<Map<String, Value>> {
+        let entries: Vec<_> = self.entries.lock().values().cloned().collect();
+        entries.iter().map(|e| e.lock().acc.clone()).collect()
     }
 
     pub fn last_used_ms(&self, id: &str) -> Option<f64> {
@@ -264,6 +289,27 @@ impl AccountQuotaBook {
             f.account(saved.clone());
         }
         Some((saved, outcome))
+    }
+
+    /// `ingestHeaders(accountId, headers)` for the Rust Anthropic dataplane (#4016): merge one
+    /// passive `anthropic-ratelimit-unified-*` snapshot into the hot row under its lock and queue
+    /// it on `QuotaFlusher`. Returns the saved row when any window changed; `None` when the
+    /// account is not loaded or every window was older than what is stored.
+    pub fn ingest_passive_headers(
+        &self,
+        ev: &gateway_upstream::AnthropicQuotaPersistEvent,
+        now: f64,
+    ) -> Option<Map<String, Value>> {
+        let entry = self.slot_lock(&ev.account_id)?;
+        let mut g = entry.lock();
+        if !apply_passive_headers(&mut g.acc, ev, now) {
+            return None;
+        }
+        let saved = g.acc.clone();
+        if let Some(f) = &self.flusher {
+            f.account(saved.clone());
+        }
+        Some(saved)
     }
 
     /// `recordLastProbe(accountId, probe)` on a loaded account: a test probe never overwrites a
@@ -359,18 +405,9 @@ fn first_v<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
     last
 }
 
-fn write_official_win(
-    acc: &mut Map<String, Value>,
-    key: &str,
-    inc: &Value,
-    updated_at: &str,
-    observed_at: Option<&str>,
-) -> bool {
-    let Some(next) = quota_oauth::apply_official_window(inc) else {
-        return false;
-    };
-    let stale = truthy_v(next.get("stale"));
-    window::record_quota_observation(acc, "official", key, if stale { None } else { observed_at });
+fn write_official_win(acc: &mut Map<String, Value>, key: &str, mut next: Value, updated_at: &str) {
+    next["sampled_at"] = json!(updated_at);
+    window::record_quota_observation(acc, "official", key, Some(updated_at));
     let u = window::unified_mut(acc);
     if !truthy_v(u.get("official")) {
         u.insert("official".into(), json!({}));
@@ -380,6 +417,332 @@ fn write_official_win(
         o.insert("updated_at".into(), json!(updated_at));
     }
     u.insert(key.into(), next);
+}
+
+fn header_time(u: &Value, key: &str) -> Option<f64> {
+    window::parse_timestamp_ms(u["headers"][key].get("sampled_at"))
+        .or_else(|| window::parse_timestamp_ms(u["quota_observed_at"]["headers"].get(key)))
+}
+
+fn store_header(acc: &mut Map<String, Value>, key: &str, mut reading: Value, at: &str) {
+    reading["sampled_at"] = json!(at);
+    window::record_quota_observation(acc, "headers", key, Some(at));
+    let headers = window::obj_mut(window::unified_mut(acc), "headers");
+    headers.insert(key.into(), reading);
+    if window::parse_timestamp_ms(headers.get("sampled_at"))
+        < window::parse_timestamp_ms(Some(&json!(at)))
+    {
+        headers.insert("sampled_at".into(), json!(at));
+    }
+}
+
+pub(super) fn merge_passive_windows(
+    acc: &mut Map<String, Value>,
+    samples: [Option<QuotaSample>; 2],
+    now: f64,
+) {
+    for (key, sample) in ["5h", "7d"].into_iter().zip(samples) {
+        let Some(sample) = sample else { continue };
+        let at = sample.sampled_ms as f64;
+        if sample.reset_ms.is_some_and(|ms| ms as f64 <= now)
+            || at + window::history_window_ms(key) <= now
+            || !quota_oauth::check_reset_window_write(acc, key, None, Some(at), None, false).allowed
+        {
+            continue;
+        }
+        window::preserve_quota_observation_times(acc);
+        let u = &acc["unified"];
+        if header_time(u, key).is_some_and(|t| t >= at) {
+            continue;
+        }
+        let previous = &u["headers"][key];
+        let reset = sample
+            .reset_ms
+            .map(|ms| json!(window::iso(ms as f64)))
+            .or_else(|| {
+                previous
+                    .get("reset")
+                    .filter(|r| window::parse_reset_ms(Some(r)) > now)
+                    .cloned()
+            });
+        let reading = json!({
+            "utilization": f64::from(sample.used_pct) / 100.0,
+            "reset": reset, "status": if sample.used_pct >= 100.0 { "rejected" } else { "allowed" },
+        });
+        store_header(acc, key, reading, &window::iso(at));
+    }
+}
+
+/// `statusFromUtil(u)` (account-quota.mjs:3674): the status of a window whose header carried a
+/// utilization but no status.
+fn status_from_util(raw: f64) -> &'static str {
+    let ratio = if raw > 1.5 { raw / 100.0 } else { raw };
+    if ratio >= 1.0 {
+        "rate_limited"
+    } else if ratio >= 0.85 {
+        "warning"
+    } else {
+        "active"
+    }
+}
+
+fn is_rejected_text(s: &str) -> bool {
+    s.eq_ignore_ascii_case("rejected") || s.eq_ignore_ascii_case("rate_limited")
+}
+
+fn is_rejected_status(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(is_rejected_text)
+}
+
+/// When each source last observed `key`: `(headers, official)`. `7d_oi` has no slot of its own
+/// under `headers`; the official probe and Node also keep that window at `unified["7d_oi"]`,
+/// which the panel reads first, so its stamp counts as a header observation.
+fn window_observed_ms(u: &Value, key: &str) -> (Option<f64>, Option<f64>) {
+    let headers = [
+        window::parse_timestamp_ms(u["headers"][key].get("sampled_at")),
+        window::parse_timestamp_ms(u["quota_observed_at"]["headers"].get(key)),
+        (key == "7d_oi")
+            .then(|| window::parse_timestamp_ms(u[key].get("sampled_at")))
+            .flatten(),
+    ];
+    let official = [
+        window::parse_timestamp_ms(u["official"][key].get("sampled_at")),
+        window::parse_timestamp_ms(u["quota_observed_at"]["official"].get(key)),
+    ];
+    let newest = |v: &[Option<f64>]| v.iter().flatten().copied().reduce(f64::max);
+    (newest(&headers), newest(&official))
+}
+
+/// A passive sample stamped `at` may replace the stored `key` window: it is newer than the
+/// stored official reading, and not older than the stored passive one. Equal passive stamps are
+/// allowed because the scheduler's lossy `QuotaSample` of the same response (`merge_passive_windows`)
+/// carries the same millisecond; the precise header snapshot must win over it.
+fn passive_sample_is_newer(u: &Value, key: &str, at: f64) -> bool {
+    let (headers, official) = window_observed_ms(u, key);
+    headers.is_none_or(|t| at >= t) && official.is_none_or(|t| at > t)
+}
+
+/// `load`'s merge: copy every quota window `hot` observed strictly after `incoming` did.
+fn carry_newer_windows(incoming: &mut Map<String, Value>, hot: &Map<String, Value>) {
+    let Some(Value::Object(hot_u)) = hot.get("unified") else {
+        return;
+    };
+    let hot_v = Value::Object(hot_u.clone());
+    let stamp = |v: &Value| window::parse_timestamp_ms(v.get("sampled_at"));
+    let newer = |h: Option<f64>, i: Option<f64>| h.is_some_and(|h| i.is_none_or(|i| h > i));
+    let mut carried_headers = false;
+    for key in ["5h", "7d", "7d_oi"] {
+        let in_v = incoming.get("unified").cloned().unwrap_or(Value::Null);
+        let (hot_h, hot_o) = window_observed_ms(&hot_v, key);
+        let (in_h, in_o) = window_observed_ms(&in_v, key);
+        // An operator clear drops the sample stamp on purpose; it must win.
+        let cleared = in_v["headers"][key]["stale_reason"] == "operator_clear";
+        if !cleared && newer(hot_h, in_h) {
+            let u = window::unified_mut(incoming);
+            if let Some(w) = hot_u.get("headers").and_then(|h| h.get(key)) {
+                window::obj_mut(u, "headers").insert(key.into(), w.clone());
+            }
+            if let Some(t) = hot_v["quota_observed_at"]["headers"].get(key) {
+                let times = window::obj_mut(u, "quota_observed_at");
+                window::obj_mut(times, "headers").insert(key.into(), t.clone());
+            }
+            carried_headers = true;
+        }
+        if newer(hot_o, in_o) {
+            let u = window::unified_mut(incoming);
+            if let Some(w) = hot_u.get("official").and_then(|o| o.get(key)) {
+                window::obj_mut(u, "official").insert(key.into(), w.clone());
+            }
+            if let Some(t) = hot_v["quota_observed_at"]["official"].get(key) {
+                let times = window::obj_mut(u, "quota_observed_at");
+                window::obj_mut(times, "official").insert(key.into(), t.clone());
+            }
+            if key != "7d_oi" {
+                if let Some(w) = hot_u.get(key) {
+                    u.insert(key.into(), w.clone());
+                }
+            }
+        }
+        if key == "7d_oi"
+            && let Some(w) = hot_u.get(key)
+            && newer(stamp(w), stamp(&in_v[key]))
+        {
+            window::unified_mut(incoming).insert(key.into(), w.clone());
+        }
+    }
+    if carried_headers {
+        let headers = window::obj_mut(window::unified_mut(incoming), "headers");
+        let hot_h = &hot_v["headers"];
+        if newer(stamp(hot_h), stamp(&Value::Object(headers.clone()))) {
+            headers.insert("sampled_at".into(), hot_h["sampled_at"].clone());
+        }
+        let exhausted = |v: Option<&Value>| window::parse_timestamp_ms(v);
+        if newer(
+            exhausted(hot_h.get("exhausted_at")),
+            exhausted(headers.get("exhausted_at")),
+        ) {
+            headers.insert("exhausted_at".into(), hot_h["exhausted_at"].clone());
+        }
+        let rejected = ["5h", "7d"]
+            .iter()
+            .any(|k| is_rejected_status(headers.get(*k).and_then(|w| w.get("status"))));
+        if !rejected && headers.get("exhausted_at").is_some_and(|v| !v.is_null()) {
+            headers.insert("exhausted_at".into(), Value::Null);
+        }
+    }
+}
+
+/// The stored reset as ISO when it parses, else the header text verbatim.
+fn reset_value(raw: Option<&str>) -> Option<Value> {
+    let raw = raw?;
+    let ms = window::parse_reset_ms(Some(&json!(raw)));
+    Some(if ms.is_finite() {
+        json!(window::iso(ms))
+    } else {
+        json!(raw)
+    })
+}
+
+/// `ingestHeaders(accountId, headers)` (account-quota.mjs:1093) for one passive Rust dataplane
+/// snapshot (#4016) → whether the row changed.
+///
+/// Each window (5h / 7d / 7d_oi) is written independently and only when the snapshot is newer
+/// than every observation the row already holds for that window, from passive headers or the
+/// official `/usage` probe. A late or out-of-order delivery is therefore a no-op instead of
+/// overwriting a fresher reading; the probe keeps its own `newer_headers` guard
+/// (`apply_oauth_usage`) for the opposite order. A response whose request started before a
+/// confirmed reset boundary is denied by `checkResetWindowWrite`. Only the passive slots are
+/// written (`unified.headers.*`, `unified["7d_oi"]`): `unified.official`, the request counters
+/// and the scheduler gate stay untouched.
+pub(crate) fn apply_passive_headers(
+    acc: &mut Map<String, Value>,
+    ev: &gateway_upstream::AnthropicQuotaPersistEvent,
+    now: f64,
+) -> bool {
+    let at_ms = ev.sampled_at_ms as f64;
+    let at = window::iso(at_ms);
+    let started = Some(ev.request_started_at_ms as f64).filter(|s| *s > 0.0);
+    window::preserve_quota_observation_times(acc);
+    // Claim / overage carry no stamp of their own: they follow the newest passive sample only.
+    let newest_sample = window::parse_timestamp_ms(acc["unified"]["headers"].get("sampled_at"));
+    let latest = newest_sample.is_none_or(|t| at_ms >= t);
+    let mut wrote = Vec::new();
+    let mut any_allowed = false;
+    for key in ["5h", "7d", "7d_oi"] {
+        let check = quota_oauth::check_reset_window_write(acc, key, None, started, None, false);
+        any_allowed |= check.allowed;
+        let Some(inc) = ev.window(key) else { continue };
+        if !check.allowed
+            || !passive_sample_is_newer(&acc["unified"], key, at_ms)
+            || (key == "7d_oi" && inc.utilization.is_none() && inc.status.is_none())
+        {
+            continue;
+        }
+        let reconcile = check.pending_reset
+            && (inc.utilization.is_some() || inc.status.as_deref().is_some_and(is_rejected_text));
+        let u = &acc["unified"];
+        let stored = if key == "7d_oi" {
+            &u[key]
+        } else {
+            &u["headers"][key]
+        };
+        let cur = if reconcile
+            || window::parse_reset_ms(stored.get("reset")) <= now
+            || window::is_lifted_no_reset_reject(Some(stored))
+        {
+            &Value::Null
+        } else {
+            stored
+        };
+        let utilization = inc
+            .utilization
+            .map(json_num)
+            .or_else(|| window::nn(cur.get("utilization")).cloned())
+            .unwrap_or(Value::Null);
+        let reset = reset_value(inc.reset.as_deref())
+            .or_else(|| window::nn(cur.get("reset")).cloned())
+            .unwrap_or(Value::Null);
+        let status = inc
+            .status
+            .clone()
+            .map(Value::String)
+            .or_else(|| inc.utilization.map(|v| json!(status_from_util(v))))
+            .or_else(|| window::nn(cur.get("status")).cloned())
+            .unwrap_or(Value::Null);
+        let mut reading = json!({ "utilization": utilization, "reset": reset, "status": status });
+        if let Some(t) = stored.get("rate_limit_type").filter(|v| truthy_v(Some(v))) {
+            reading["rate_limit_type"] = t.clone();
+        }
+        if key == "7d_oi" {
+            reading["sampled_at"] = json!(at);
+            window::unified_mut(acc).insert(key.into(), reading.clone());
+        }
+        store_header(acc, key, reading, &at);
+        if reconcile {
+            let b = window::obj_mut(window::unified_mut(acc), "reset_boundaries")
+                .entry(key)
+                .or_insert_with(|| json!({}));
+            b["reconciled"] = json!(true);
+            b["reconciled_at"] = json!(at);
+        }
+        wrote.push(key);
+    }
+    let claim = ev.representative_claim.as_deref();
+    let mut changed = !wrote.is_empty();
+    if any_allowed && latest {
+        let u = window::unified_mut(acc);
+        for (field, value) in [
+            ("representative_claim", claim),
+            ("overage_status", ev.overage_status.as_deref()),
+        ] {
+            if let Some(v) = value
+                && u.get(field) != Some(&json!(v))
+            {
+                u.insert(field.into(), json!(v));
+                changed = true;
+            }
+        }
+        if let Some(c) = claim.filter(|c| {
+            let c = c.to_ascii_lowercase();
+            c.contains("seven_day_overage_included") || c.contains("7d_oi")
+        }) && wrote.contains(&"7d_oi")
+            && let Some(Value::Object(oi)) = u.get_mut("7d_oi")
+        {
+            oi.insert("claim".into(), json!(c));
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let u = window::unified_mut(acc);
+    u.insert("updated_at".into(), json!(at));
+    let headers = window::obj_mut(u, "headers");
+    // `settleElapsedHeaderWindows`: a window this snapshot did not read again, whose reset has
+    // passed, is stored stale now instead of sitting beside fresher numbers.
+    for key in ["5h", "7d"] {
+        if wrote.contains(&key) || headers.get(key).is_some_and(|w| w["stale"] == true) {
+            continue;
+        }
+        if let Some(w) = window::wipe_elapsed_window(headers.get(key), now) {
+            headers.insert(key.into(), w);
+        }
+    }
+    // `exhausted_at` anchors the panel's no-reset reject hold: refresh it on every rejected
+    // reading and clear it once neither 5h nor 7d is rejected any more.
+    let rejected = ["5h", "7d"]
+        .iter()
+        .any(|k| is_rejected_status(headers.get(*k).and_then(|w| w.get("status"))));
+    let fresh_reject = ["5h", "7d"].iter().any(|k| {
+        wrote.contains(k) && is_rejected_status(headers.get(*k).and_then(|w| w.get("status")))
+    });
+    if fresh_reject {
+        headers.insert("exhausted_at".into(), json!(at));
+    } else if !rejected && headers.get("exhausted_at").is_some_and(|v| !v.is_null()) {
+        headers.insert("exhausted_at".into(), Value::Null);
+    }
+    let readings = ["5h", "7d"].map(|key| (key, acc["unified"]["headers"].get(key).cloned()));
+    let history = window::roll_window_history(acc.get("window_history"), &readings, now);
+    acc.insert("window_history".into(), history);
     true
 }
 
@@ -398,6 +761,7 @@ fn apply_oauth_usage(
             .or_else(|| p("now")),
     )
     .unwrap_or(wall);
+    merge_passive_windows(acc, opts.samples, now_ms);
     let started_src = opts
         .started_at
         .as_ref()
@@ -500,18 +864,6 @@ fn apply_oauth_usage(
         .unwrap_or(&empty)
         .clone();
 
-    let observed = if usage_ok {
-        Some(now_iso.as_str())
-    } else {
-        None
-    };
-    let mut fresh = [false; 3];
-    if c5.allowed && write_official_win(acc, "5h", &w5, &now_iso, observed) {
-        fresh[0] = true;
-    }
-    if c7.allowed && write_official_win(acc, "7d", &w7, &now_iso, observed) {
-        fresh[1] = true;
-    }
     if let Some(son) = p("seven_day_sonnet").filter(|v| truthy_v(Some(v))) {
         window::unified_mut(acc).insert(
             "seven_day_sonnet".into(),
@@ -555,66 +907,116 @@ fn apply_oauth_usage(
     ])
     .filter(|v| truthy_v(Some(v)))
     .cloned();
-    if let Some(oi_val) = oi {
-        if coi.allowed && !fable_transport {
-            let invented =
-                fable.is_some_and(|fb| quota_oauth::is_invented_fable_window(fb, &oi_val));
-            if !invented && write_official_win(acc, "7d_oi", &oi_val, &now_iso, observed) {
-                fresh[2] = true;
-            }
-        }
-    }
+    let oi = oi.filter(|v| {
+        !fable_transport && !fable.is_some_and(|fb| quota_oauth::is_invented_fable_window(fb, v))
+    });
 
-    // Reconcile pending reset boundaries and mirror fresh official windows into `headers` when
-    // headers have no live reading or active calibration/force_reconcile was requested.
     let active = opts.active_calibration
         && p("ok") == Some(&Value::Bool(true))
         && usage_status == 200.0
         && p("limits_present") == Some(&Value::Bool(true));
     let mut reconciled_windows = Vec::new();
-    for (idx, (key, chk)) in [("5h", c5), ("7d", c7), ("7d_oi", coi)]
+    let mut retained = Vec::new();
+    let mut settle_ms = 0.0_f64;
+    let latest_activity = [acc.get("last_used"), acc.get("last_used_at")]
         .into_iter()
-        .enumerate()
-    {
-        if !fresh[idx] {
+        .filter_map(window::parse_timestamp_ms)
+        .reduce(f64::max);
+    let start = started_ms.or(probed_ms).unwrap_or(now_ms);
+    for (key, chk, incoming) in [
+        ("5h", c5, &w5),
+        ("7d", c7, &w7),
+        ("7d_oi", coi, oi.as_ref().unwrap_or(&empty)),
+    ] {
+        if !usage_ok || (!chk.allowed && !active) {
             continue;
         }
-        let off = window::at(window::at(acc.get("unified"), "official"), key).cloned();
-        let Some(off_obj) = off.filter(|v| v.is_object()) else {
+        let Some(mut off_obj) = quota_oauth::apply_official_window(incoming) else {
             continue;
         };
-        let hdr_existing = window::at(window::at(acc.get("unified"), "headers"), key).cloned();
-        let hdr_empty = !window::window_has_data(hdr_existing.as_ref());
-        let hdr_reset_elapsed = hdr_existing.as_ref().is_some_and(|h| {
-            let r = window::parse_reset_ms(h.get("reset"));
-            r.is_finite() && r <= now_ms
-        });
-        let should_write_header =
-            hdr_empty || hdr_reset_elapsed || chk.pending_reset || (active && opts.force_reconcile);
-        if should_write_header {
-            let u = window::unified_mut(acc);
-            if !u.get("headers").is_some_and(Value::is_object) {
-                u.insert("headers".into(), json!({}));
-            }
-            let mut hw = off_obj.as_object().cloned().unwrap_or_default();
-            hw.insert("sampled_at".into(), json!(now_iso));
-            if let Some(Value::Object(h)) = u.get_mut("headers") {
-                h.insert(key.into(), Value::Object(hw));
-                h.insert("sampled_at".into(), json!(now_iso));
-            }
-            if chk.pending_reset {
-                if let Some(Value::Object(b)) = u
-                    .get_mut("reset_boundaries")
-                    .and_then(Value::as_object_mut)
-                    .and_then(|m| m.get_mut(key))
-                {
-                    b.insert("reconciled".into(), json!(true));
-                    b.insert("reconciled_at".into(), json!(now_iso));
-                }
-                reconciled_windows.push(key);
-            }
+        if off_obj["stale"] == true || window::parse_reset_ms(off_obj.get("reset")) <= now_ms {
+            continue;
         }
+        let u = &acc["unified"];
+        let header = &u["headers"][key];
+        let sample = header_time(u, key);
+        let current = header["utilization"]
+            .as_f64()
+            .map(|v| if v > 1.5 { v / 100.0 } else { v });
+        let reset = window::parse_reset_ms(header.get("reset"));
+        let live = !chk.pending_reset
+            && current.is_some()
+            && header["stale"] != true
+            && (!reset.is_finite() || reset > now_ms);
+        let Some(used) = off_obj["utilization"].as_f64() else {
+            if chk.allowed && !live && !chk.pending_reset {
+                write_official_win(acc, key, off_obj, &now_iso);
+            }
+            continue;
+        };
+        let last_official = window::parse_timestamp_ms(u["quota_observed_at"]["official"].get(key));
+        let recent = sample.into_iter().chain(latest_activity).reduce(f64::max);
+        let remaining = recent.map_or(0.0, |t| (300_000.0 - (start - t)).max(0.0));
+        let large_drop = live && current.is_some_and(|v| v >= 0.4 && used <= 0.15);
+        let reason = if !chk.allowed {
+            Some("reset_boundary")
+        } else if active && opts.inflight > 0.0 {
+            Some("inflight")
+        } else if last_official.is_some_and(|t| t > probed_ms.unwrap_or(now_ms))
+            || recent.is_some_and(|t| t >= start || t > probed_ms.unwrap_or(now_ms))
+        {
+            Some("newer_headers")
+        } else if live && used >= 1.0 && reset > window::parse_reset_ms(off_obj.get("reset")) {
+            Some("official_leftover_limit")
+        } else if large_drop && remaining > 0.0 && !opts.force_reconcile {
+            Some("settle_window")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            if reason == "settle_window" {
+                write_official_win(acc, key, off_obj, &now_iso);
+            }
+            if active && current != Some(used) {
+                let wait = if reason == "settle_window" {
+                    remaining
+                } else {
+                    0.0
+                };
+                settle_ms = settle_ms.max(wait);
+                retained.push(
+                    json!({"window":key,"reason":reason,"official_utilization":used,
+                    "retained_utilization":current,"official_updated_at":now_iso,
+                    "header_sampled_at":sample.map(window::iso),"settle_remaining_ms":wait}),
+                );
+            }
+            continue;
+        }
+        if live && off_obj["reset"].is_null() {
+            off_obj["reset"] = header["reset"].clone();
+        }
+        let same_reset = header["reset"] == off_obj["reset"];
+        let was_limited = window::is_official_window_limited(header, now_ms);
+        write_official_win(acc, key, off_obj.clone(), &now_iso);
+        // Background probes can advance a live counter. A decrease in the same
+        // window needs explicit calibration or a new reset boundary.
+        if !active && live && current.is_some_and(|v| v > used) && same_reset && !was_limited {
+            continue;
+        }
+        store_header(acc, key, off_obj, &now_iso);
+        if chk.pending_reset {
+            let b = window::obj_mut(window::unified_mut(acc), "reset_boundaries")
+                .entry(key)
+                .or_insert_with(|| json!({}));
+            b["reconciled"] = json!(true);
+            b["reconciled_at"] = json!(now_iso);
+        }
+        reconciled_windows.push(key);
     }
+
+    let readings = ["5h", "7d"].map(|key| (key, acc["unified"]["headers"].get(key).cloned()));
+    let history = window::roll_window_history(acc.get("window_history"), &readings, now_ms);
+    acc.insert("window_history".into(), history);
 
     // Record `last_probe` and `updated_at`.
     let source = p("source")
@@ -647,6 +1049,10 @@ fn apply_oauth_usage(
     out.calibration = if active {
         json!({
             "active": true,
+            "reconciled": retained.is_empty(),
+            "can_force_reconcile": !retained.is_empty() && retained.iter().all(|w| w["reason"] == "settle_window"),
+            "retained_windows": retained,
+            "settle_remaining_ms": settle_ms,
             "force_reconcile": opts.force_reconcile,
             "reconciled_windows": reconciled_windows,
             "inflight": opts.inflight,
@@ -1028,8 +1434,8 @@ impl Accounts {
     }
 
     pub fn save(&self, acc: Map<String, Value>) {
-        self.quota.load(acc.clone());
-        self.flusher.account(acc);
+        let stored = self.quota.load(acc);
+        self.flusher.account(stored);
     }
 
     fn default_max(&self) -> f64 {
@@ -1203,20 +1609,159 @@ impl vm2_slot::slot_code::SlotIdentityRepo for PgSlotRegistry {
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
+/// What one retry of a pending registry release did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryStep {
+    /// The row is inactive now; the release is settled.
+    Done,
+    /// The slot was activated again (or a newer release took over): nothing to give back.
+    Cancelled,
+    /// PG still fails; try again later.
+    Again,
+}
+
+/// Registry rows a rolled-back create could not give back (`mark_inactive` failed, e.g. PG
+/// down): slot id → generation of the release. Every step runs under [`REGISTRY_LOCK`].
+struct PendingSlotReleases {
+    next: AtomicU64,
+    pending: Mutex<BTreeMap<String, u64>>,
+}
+
+static PENDING_SLOT_RELEASES: PendingSlotReleases = PendingSlotReleases::new();
+
+impl PendingSlotReleases {
+    const fn new() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            pending: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Give the row back with `mark`. On failure the release is queued under a new
+    /// generation, returned for the retry task. The caller holds [`REGISTRY_LOCK`].
+    fn release<E: std::fmt::Display>(
+        &self,
+        slot_id: &str,
+        mark: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Option<u64> {
+        match mark(slot_id) {
+            Ok(()) => {
+                self.pending.lock().remove(slot_id);
+                None
+            }
+            Err(err) => {
+                eprintln!("[p6r] release_slot mark_inactive failed for {slot_id}: {err}");
+                let generation = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+                self.pending.lock().insert(slot_id.to_owned(), generation);
+                Some(generation)
+            }
+        }
+    }
+
+    /// The slot is active again (`ensure_slot_code`, under [`REGISTRY_LOCK`]): no pending
+    /// release may touch it.
+    fn cancel(&self, slot_id: &str) {
+        self.pending.lock().remove(slot_id);
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self, slot_id: &str) -> bool {
+        self.pending.lock().contains_key(slot_id)
+    }
+
+    /// One retry of release `generation`, under [`REGISTRY_LOCK`] like every activation:
+    /// cancelled when the slot was activated again (or released anew) since.
+    fn retry_step<E: std::fmt::Display>(
+        &self,
+        slot_id: &str,
+        generation: u64,
+        mark: impl FnOnce(&str) -> Result<(), E>,
+    ) -> RetryStep {
+        if self.pending.lock().get(slot_id) != Some(&generation) {
+            return RetryStep::Cancelled;
+        }
+        match mark(slot_id) {
+            Ok(()) => {
+                self.pending.lock().remove(slot_id);
+                RetryStep::Done
+            }
+            Err(err) => {
+                eprintln!("[p6r] release_slot mark_inactive retry failed for {slot_id}: {err}");
+                RetryStep::Again
+            }
+        }
+    }
+}
+
+/// Run `step` (on the blocking pool: it takes [`REGISTRY_LOCK`]) with exponential backoff
+/// (1 s doubling to 60 s) until it is done or cancelled.
+async fn retry_with_backoff(step: Arc<dyn Fn() -> RetryStep + Send + Sync>) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let s = step.clone();
+        match tokio::task::spawn_blocking(move || s()).await {
+            Ok(RetryStep::Again) => {}
+            Ok(RetryStep::Done | RetryStep::Cancelled) => return,
+            Err(err) => {
+                eprintln!("[p6r] release_slot retry task failed: {err}");
+                return;
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// `mark_inactive` on the registry row, publishing the cache on success.
+fn mark_slot_inactive(store: &vm2_store::Store, slot_id: &str) -> Result<(), String> {
+    let (st, id) = (store.clone(), slot_id.to_owned());
+    block(async move {
+        let c = st.slot_identities().mark_inactive(&id, None).await?;
+        c.publish(st.cache().as_ref());
+        Ok::<(), vm2_store::StoreError>(())
+    })
+    .ok_or_else(|| "no multi-thread tokio runtime".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// A rolled-back create gives its registry row back; a PG failure is retried in the
+/// background until the row is inactive or the slot is activated again.
+fn release_slot_row(store: &vm2_store::Store, slot_id: &str) {
+    let _g = REGISTRY_LOCK.lock();
+    let Some(generation) =
+        PENDING_SLOT_RELEASES.release(slot_id, |id| mark_slot_inactive(store, id))
+    else {
+        return;
+    };
+    let Ok(h) = tokio::runtime::Handle::try_current() else {
+        eprintln!("[p6r] release_slot retry for {slot_id} not scheduled: no tokio runtime");
+        return;
+    };
+    let (store, slot_id) = (store.clone(), slot_id.to_owned());
+    h.spawn(retry_with_backoff(Arc::new(move || {
+        let _g = REGISTRY_LOCK.lock();
+        PENDING_SLOT_RELEASES.retry_step(&slot_id, generation, |id| mark_slot_inactive(&store, id))
+    })));
+}
+
 fn ensure_slot_code(
     store: &vm2_store::Store,
     vm_id: &str,
+    provider: &str,
     email: Option<&str>,
     display_name: Option<&str>,
     created_at: Option<&str>,
 ) -> Option<vm2_slot::slot_code::SlotIdentity> {
     let _g = REGISTRY_LOCK.lock();
+    // The id is (re)activated: a pending release of an earlier rolled-back create must never
+    // mark this row inactive (round 5 P2).
+    PENDING_SLOT_RELEASES.cancel(&vm2_slot::slot_code::canonical_slot_id(vm_id, provider));
     let mut repo = PgSlotRegistry {
         store: store.clone(),
     };
     let args = vm2_slot::slot_code::EnsureSlot {
         raw_id: Some(vm_id.to_owned()),
-        provider: "anthropic".into(),
+        provider: provider.to_owned(),
         email: email.map(str::to_owned),
         display_name: display_name.map(str::to_owned),
         created_at: created_at.map(str::to_owned),
@@ -1353,6 +1898,8 @@ impl vm2_slot::package_import::PackageIdentity for PackageRest {
         _timezone: &JsValue,
         _locale: &JsValue,
         _runtime: &str,
+        _computer_os: Option<&str>,
+        _source: Option<&JsObject>,
     ) -> Result<JsObject, vm2_slot::package_import::PkgError> {
         Err(vm2_slot::package_import::PkgError {
             status: 500,
@@ -1400,7 +1947,16 @@ impl vm2_slot::package_import::PackageIdentity for PackageRest {
         );
     }
     fn ensure_slot(&self, id: &str, display_name: Option<&str>) -> Option<(String, f64)> {
-        ensure_slot_code(&self.store, id, None, display_name, None)
+        ensure_slot_code(&self.store, id, "anthropic", None, display_name, None)
+            .map(|r| (r.slot_code, r.slot_seq as f64))
+    }
+    fn ensure_slot_for_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        display_name: Option<&str>,
+    ) -> Option<(String, f64)> {
+        ensure_slot_code(&self.store, id, provider, None, display_name, None)
             .map(|r| (r.slot_code, r.slot_seq as f64))
     }
     fn lifecycle(&self, event: JsObject) {
@@ -1604,7 +2160,7 @@ pub struct P6Runtime {
     proxies_view: PoolProxies,
     package_exit: vm2_hostports::package_exit::ControllerPackageExit,
     package_identity: vm2_slot::identity::source::IdentityPackage,
-    package_credentials: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
+    package_credentials: GatewayPackageCredentials,
     create_env: Arc<vm2_slot::identity::source::IdentityCreateEnv>,
     /// The Gemini host (`listGeminiEnvs` for `/suppliers`), set once the Gemini panel exists.
     pub gemini_host: OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>,
@@ -1619,6 +2175,8 @@ pub struct P6Runtime {
     pub test_chat: OnceLock<crate::cp_wire::monitors::Shared>,
     /// Shared `LateMonitors` fallback for `MonitorRuntime` methods if invoked via `SlotOpsRuntime`.
     pub monitors: OnceLock<Arc<crate::cp_wire::monitors::LateMonitors>>,
+    /// #4016: coalesced `event: quota` feed, notified on every quota window write.
+    pub quota_feed: OnceLock<Arc<crate::cp_wire::quota_feed::QuotaFeed>>,
 }
 
 /// Inputs of [`P6Runtime::new`].
@@ -1637,6 +2195,13 @@ pub struct P6Inputs {
 }
 
 impl P6Runtime {
+    /// Announce a quota window write of `account` (bound to `vm_id`) to the panel feed.
+    pub fn notify_quota_window(&self, vm_id: &str, account: &str) {
+        if let Some(feed) = self.quota_feed.get() {
+            feed.update(vm_id, account);
+        }
+    }
+
     pub fn new(i: P6Inputs) -> Arc<Self> {
         let host = i.host.clone();
         let p6 = host.p6();
@@ -1656,6 +2221,8 @@ impl P6Runtime {
             rest,
         };
         let store_e = i.store.clone();
+        let store_sync = i.store.clone();
+        let store_release = i.store.clone();
         let proxies_c = i.slots.proxies.clone();
         let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
             kvm: host.kvm_probe.clone(),
@@ -1663,14 +2230,52 @@ impl P6Runtime {
             crag_supported: crate::cp_wire::host::crag_supported(&host.package),
             wrap: host.wrap.clone(),
             package: host.package.clone(),
-            ensure_slot: Arc::new(move |id: &str, display: Option<&str>, created: &str| {
-                ensure_slot_code(&store_e, id, None, display, Some(created))
-                    .map(|r| (r.slot_code, r.slot_seq as f64))
-            }),
-            proxy_row: Arc::new(move |proxy_id: &str| {
-                PoolProxies(proxies_c.clone())
-                    .row(proxy_id)
-                    .map(|r| val(&r))
+            ensure_slot: Arc::new(
+                move |id: &str, provider: &str, display: Option<&str>, created: &str| {
+                    ensure_slot_code(&store_e, id, provider, None, display, Some(created))
+                        .map(|r| (r.slot_code, r.slot_seq as f64))
+                },
+            ),
+            sync_slot_name: Some(Arc::new(
+                move |id: &str, provider: &str, display_name: &str| {
+                    let st = store_sync.clone();
+                    let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+                    let mut patch = Map::new();
+                    patch.insert("display_name".into(), json!(display_name));
+                    let _ = block(async move {
+                        if let Ok(c) = st.slot_identities().update_metadata(&slot_id, &patch).await
+                        {
+                            c.publish(st.cache().as_ref());
+                        }
+                    });
+                },
+            )),
+            // A rolled-back create gives its registry row back (inactive, code kept for a
+            // retry under the same id). Synchronous like `ensure_slot`, before the id is free
+            // again, so it can never land on the row a retry has just activated. A PG failure
+            // is logged and retried; a later activation of the id cancels that retry.
+            release_slot: Some(Arc::new(move |id: &str, provider: &str| {
+                let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+                release_slot_row(&store_release, &slot_id);
+            })),
+            proxy_row: Arc::new({
+                let svc = proxies_c.clone();
+                move |proxy_id: &str| {
+                    let svc = svc.clone();
+                    PoolProxies(svc.clone()).row(proxy_id).map(|mut r| {
+                        // The create route's picked-exit check reads `bind_limit` (the
+                        // snapshot view injects the pool-wide limit; the raw pool row does
+                        // not carry it). Mirror `public_proxy` here: the global limit from
+                        // `proxy_pool_config`.
+                        let limit = block(async move {
+                            let ctl = svc.ctl.lock().await;
+                            vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config)
+                        })
+                        .unwrap_or(5.0);
+                        r.set("bind_limit", JsValue::from(limit));
+                        val(&r)
+                    })
+                }
             }),
             random: Arc::new(vm2_slot::machine_spec::SystemRandom),
         });
@@ -1684,9 +2289,14 @@ impl P6Runtime {
             store: i.store.clone(),
             routing: host.routing.clone(),
         };
-        let package_credentials = vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
-            i.slots.refresh.clone(),
-        );
+        let package_credentials = GatewayPackageCredentials {
+            claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
+                i.slots.refresh.clone(),
+            ),
+            codex_supervisor: i.codex_cred.codex_supervisor.clone(),
+            routing: i.codex_cred.routing.clone(),
+            store: i.store.clone(),
+        };
         Arc::new(Self {
             proxies_view: PoolProxies(i.slots.proxies.clone()),
             package_credentials,
@@ -1710,6 +2320,7 @@ impl P6Runtime {
             models: OnceLock::new(),
             test_chat: OnceLock::new(),
             monitors: OnceLock::new(),
+            quota_feed: OnceLock::new(),
         })
     }
 
@@ -1929,13 +2540,22 @@ impl P6Runtime {
                 started_at: Some(json!(started_at)),
                 reset_generations: (account_id == initial_account_id).then_some(reset_generations),
                 ..Default::default()
-            };
-            let _ = self.accounts.quota.ingest_oauth_usage(
+            }
+            .with_activity(&self.engine, vm_id, &account_id);
+            let saved = self.accounts.quota.ingest_oauth_usage(
                 &account_id,
                 &Value::Object(ingest_doc),
                 &opts,
                 now_ms() as f64,
             );
+            if let Some((acc, _)) = &saved {
+                // The kernel's official-CC usage stats are persisted: surface a hard
+                // rejected/100% official reading to the scheduler quota gate (wrap slots
+                // never flow passive rate-limit headers back on this path). The account
+                // row carries the authoritative `vm_id` binding for the node key.
+                crate::cp_wire::usage::push_official_quota_admission(&self.engine, Some(acc));
+                self.notify_quota_window(vm_id, &account_id);
+            }
         }
 
         let tier = stats
@@ -1983,7 +2603,7 @@ impl P6Runtime {
     }
 
     /// Codex-aware scheduler node key (`codex_vm:<id>` for Codex slots, `claude_vm:<id>` otherwise).
-    pub fn node_key(&self, vm_id: &str) -> String {
+    pub fn slot_provider(&self, vm_id: &str) -> &'static str {
         let is_codex = self
             .slots
             .vm_store
@@ -1991,7 +2611,11 @@ impl P6Runtime {
             .ok()
             .flatten()
             .is_some_and(|vm| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)));
-        if is_codex {
+        if is_codex { "openai" } else { "anthropic" }
+    }
+
+    pub fn node_key(&self, vm_id: &str) -> String {
+        if self.slot_provider(vm_id) == "openai" {
             format!("codex_vm:{vm_id}")
         } else {
             format!("claude_vm:{vm_id}")
@@ -2056,8 +2680,17 @@ impl P6Runtime {
         if recent {
             return true;
         }
+        self.sticky_active(&self.node_key(vm_id))
+    }
+
+    /// `usageProbeActive` Codex branch: `hasLiveStickyForNode('codex_vm:<id>')`.
+    pub fn codex_sticky_active(&self, vm_id: &str) -> bool {
+        self.sticky_active(&format!("codex_vm:{vm_id}"))
+    }
+
+    fn sticky_active(&self, node_key: &str) -> bool {
         match serde_json::from_value::<scheduler_proto::StickyQuery>(
-            json!({ "node_key": self.node_key(vm_id), "limit": 1 }),
+            json!({ "node_key": node_key, "limit": 1 }),
         ) {
             Ok(q) => self.engine.query_sticky(&q).total > 0,
             Err(_) => false,
@@ -2161,7 +2794,8 @@ impl P6Runtime {
         email: Option<&str>,
         display: Option<&str>,
     ) -> Option<Value> {
-        ensure_slot_code(&self.store, vm_id, email, display, None).map(|r| {
+        let provider = self.slot_provider(vm_id);
+        ensure_slot_code(&self.store, vm_id, provider, email, display, None).map(|r| {
             json!({
                 "slot_id": r.slot_id, "raw_id": r.raw_id, "provider": r.provider,
                 "slot_seq": r.slot_seq, "slot_code": r.slot_code, "email": r.email,
@@ -2406,6 +3040,104 @@ impl SlotSchedRuntime for P6Runtime {
             }
             "credential_ended" => vm2_slot::lifecycle::LifecycleSink::credential_ended(&sink, o),
             _ => vm2_slot::lifecycle::LifecycleSink::record_event(&sink, o),
+        }
+    }
+}
+
+/// The package commit's credential writer: Claude through the refresh coordinator (SAFEFIX
+/// M3), Codex through the shared Codex kernel (ABI 2 single writer of
+/// `codex-credentials.json`, Node `writeCodexPackageCredential`).
+struct GatewayPackageCredentials {
+    claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
+    codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
+    routing: Arc<vm2_panel::routing::RoutingRuntime>,
+    store: vm2_store::Store,
+}
+
+impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials {
+    fn write(
+        &self,
+        vm_id: &str,
+        home: &std::path::Path,
+        credential: &Value,
+        opts: &vm2_oauth::credfile::WriteOptions,
+        refuse_if_newer: bool,
+    ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError> {
+        self.claude
+            .write(vm_id, home, credential, opts, refuse_if_newer)
+    }
+
+    fn write_codex(
+        &self,
+        vm_id: &str,
+        vm: &JsObject,
+        account: &JsObject,
+    ) -> Result<bool, vm2_slot::package_import::PkgError> {
+        let pkg_err =
+            |status: u16, code: &str, message: String| vm2_slot::package_import::PkgError {
+                status: if (400..600).contains(&status) {
+                    status
+                } else {
+                    502
+                },
+                code: code.to_owned(),
+                message,
+            };
+        let vm_val = to_serde(&JsValue::Object(vm.clone()));
+        let mut account = match to_serde(&JsValue::Object(account.clone())) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        // `writeCodexPackageCredential` hands the kernel the enriched account.
+        crate::cp_routes::vm_codex::enrich_codex_account_identity(&mut account);
+        let routing = self.routing.current();
+        let fut = self
+            .codex_supervisor
+            .import_package_credential(&vm_val, &routing, &account);
+        // The commit is synchronous on the slot queue; the kernel call needs the gateway's
+        // multi-thread runtime (it may start the shared daemon, which must outlive this call).
+        let h = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => h,
+            _ => {
+                return Err(pkg_err(
+                    503,
+                    "codex_kernel_unavailable",
+                    "codex package import needs the gateway runtime".to_owned(),
+                ));
+            }
+        };
+        let out = tokio::task::block_in_place(|| h.block_on(fut));
+        let written = out.map_err(|e| {
+            tracing::error!(vm_id = %vm_id, error = %e, "codex package credential import through the shared kernel failed");
+            pkg_err(e.status, &e.code, e.message)
+        })?;
+        let store = self.store.clone();
+        let vid = vm_id.to_owned();
+        let delete_res = tokio::task::block_in_place(|| {
+            h.block_on(async move { store.codex_slot_runtime().delete(&vid).await })
+        });
+        handle_codex_runtime_delete_after_import(vm_id, delete_res, self.store.cache().as_ref());
+        Ok(written)
+    }
+}
+
+fn handle_codex_runtime_delete_after_import<E: std::fmt::Display>(
+    vm_id: &str,
+    result: Result<vm2_core::Committed<bool>, E>,
+    cache: &dyn vm2_core::InvalidationSink,
+) -> bool {
+    match result {
+        Ok(committed) => {
+            let _ = committed.publish(cache);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                error = %e,
+                "[p6r] codex_slot_runtime.delete failed after package credential import"
+            );
+            false
         }
     }
 }
@@ -3131,7 +3863,7 @@ impl SlotOpsRuntime for P6Runtime {
             .await;
         claude_reset_answer(vm_id, r, "claude-reset-redeem")
     }
-    async fn test_models(&self, vm_id: &str, platform: &str, _refresh: bool) -> Value {
+    async fn test_models(&self, vm_id: &str, platform: &str, refresh: bool) -> Value {
         let slot_kind = if !vm_id.is_empty() {
             self.slots.vm_store.read(vm_id).ok().flatten().map(|vm| {
                 if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)) {
@@ -3143,24 +3875,51 @@ impl SlotOpsRuntime for P6Runtime {
         } else {
             None
         };
-        let kind = slot_kind.unwrap_or(platform);
-        match kind {
-            "openai" | "codex" | "gpt" => json!({
-                "platform": "openai",
-                "models": self.gpt_policy.models(),
-            }),
+        let kind_raw = slot_kind.unwrap_or(platform);
+        let kind_norm = kind_raw.trim().to_ascii_lowercase();
+        match kind_norm.as_str() {
+            "openai" | "codex" | "gpt" | "chatgpt" => {
+                let mut source = "policy";
+                if refresh {
+                    let routing = (self.host.routing)();
+                    let (data_dir, http_client) = match self.test_chat.get() {
+                        Some(shared) => (shared.data_dir.clone(), shared.http_client.clone()),
+                        None => (self.host.project_root.join("data"), reqwest::Client::new()),
+                    };
+                    if crate::cp_routes::codex_catalog::refresh_codex_catalog_for_test_models(
+                        &self.slots.vm_store,
+                        &self.host.project_root,
+                        &data_dir,
+                        &routing,
+                        &self.gpt_policy,
+                        &http_client,
+                        vm_id,
+                    )
+                    .await
+                    {
+                        source = "chatgpt";
+                    }
+                }
+                vm2_panel::handlers::slots::lifecycle_view::test_models_view_with_gpt(
+                    "openai",
+                    &json!([]),
+                    &json!([]),
+                    &self.gpt_policy.models(),
+                    source,
+                )
+            }
             "google" | "gemini" => match self.models.get() {
                 Some(m) => json!({ "platform": "google", "models": m.gemini_models() }),
                 None => json!({ "platform": "google", "models": [] }),
             },
             _ => match self.models.get() {
                 Some(m) => vm2_panel::handlers::slots::lifecycle_view::test_models_view(
-                    kind,
+                    kind_raw,
                     &m.official_models(),
                     &m.claude_models(),
                 ),
                 None => vm2_panel::handlers::slots::lifecycle_view::test_models_view(
-                    kind,
+                    kind_raw,
                     &json!([]),
                     &json!([]),
                 ),
@@ -3625,6 +4384,36 @@ impl SlotCredRuntime for P6Runtime {
 
     /// Real local + remote cluster-node + custom-KVM credential wipe via `HostCredentialsService`.
     async fn host_wipe_credentials(&self, vm: &Value) {
+        if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+            let id = s(vm, "id");
+            if !id.is_empty() {
+                if let Err(e) = self
+                    .host
+                    .codex_supervisor
+                    .stop_codex_kernel_and_wait(&id)
+                    .await
+                {
+                    tracing::warn!(
+                        vm = %id,
+                        error = %e,
+                        "[p6r] codex_supervisor.stop_codex_kernel_and_wait failed during credential wipe"
+                    );
+                }
+                match self.store.codex_slot_runtime().delete(&id).await {
+                    Ok(c) => {
+                        let _ = c.publish(self.store.cache().as_ref());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            vm = %id,
+                            error = %e,
+                            "[p6r] codex_slot_runtime.delete failed during credential wipe"
+                        );
+                    }
+                }
+            }
+            return;
+        }
         if let Err(e) = self.credentials.wipe_credentials(vm).await {
             tracing::warn!(
                 vm = %s(vm, "id"),
@@ -4046,7 +4835,7 @@ impl SlotCredRuntime for P6Runtime {
 
     fn sync_slot_metadata(&self, vm_id: &str, email: Option<&str>, clear_email: bool) {
         let st = self.store.clone();
-        let slot_id = vm2_slot::slot_code::canonical_slot_id(vm_id, "anthropic");
+        let slot_id = vm2_slot::slot_code::canonical_slot_id(vm_id, self.slot_provider(vm_id));
         let mut patch = Map::new();
         if clear_email {
             patch.insert("email".into(), Value::Null);
@@ -4233,3 +5022,329 @@ fn import_start_opts() -> vm2_slot::lifecycle::StartOpts {
         use_installed_crag: false,
     }
 }
+
+#[cfg(test)]
+mod usage_window_tests {
+    use super::*;
+
+    #[test]
+    fn live_quota_reaches_vm_list_and_detail_per_window() {
+        use vm2_panel::handlers::slots::{
+            ListInputs,
+            detail::{DetailFacts, build_vm_detail},
+            list::build_vm_list,
+        };
+        let now = 1_800_000_000_000.0;
+        let mut row = Map::new();
+        row.insert("account_id".into(), json!("acct"));
+        row.insert("vm_id".into(), json!("vm-01"));
+        row.insert("unified".into(), json!({
+            "official":{"5h":{"utilization":1,"status":"rejected","sampled_at":window::iso(now - 1000.0)}},
+            "headers":{"7d":{"utilization":0.38,"sampled_at":window::iso(now - 10.0), "reset":window::iso(now + 86400000.0)}}
+        }));
+        let sample = QuotaSample {
+            used_pct: 55.0,
+            sampled_ms: now as u64,
+            reset_ms: Some(now as u64 + 3600000),
+        };
+        merge_passive_windows(
+            &mut row,
+            [
+                Some(sample),
+                Some(QuotaSample {
+                    sampled_ms: now as u64 - 100,
+                    ..sample
+                }),
+            ],
+            now,
+        );
+        let snapshot = crate::cp_wire::p10live::format_account(&row, None, 0.0, now);
+        let inputs = ListInputs {
+            account_snapshot: Some(json!({"accounts":[snapshot]})),
+            ..Default::default()
+        };
+        let raw = json!({"id":"vm-01","name":"Claude", "status":"running", "claude":{"account_uuid":"acct","has_access":true}});
+        let list = build_vm_list(
+            std::slice::from_ref(&raw),
+            &inputs,
+            vm2_panel::acl::PanelRole::Admin,
+            None,
+            now,
+        );
+        let detail = build_vm_detail(
+            "vm-01",
+            Some(&raw),
+            &[],
+            &inputs,
+            &DetailFacts::default(),
+            "admin",
+            None,
+            true,
+            now,
+        )
+        .unwrap();
+        for vm in [
+            &list["data"]["items"][0],
+            &detail["data"]["vm"],
+            &detail["data"]["account"],
+        ] {
+            assert_eq!(vm["utilization_5h"], 0.55);
+            assert_eq!(vm["utilization_7d"], 0.38);
+            assert_eq!(vm["reset_5h"], window::iso(now + 3600000.0));
+            assert_eq!(vm["reset_7d"], window::iso(now + 86400000.0));
+        }
+    }
+
+    #[test]
+    fn panel_tracks_successive_official_windows_and_protects_newer_samples() {
+        let book = AccountQuotaBook::new(None);
+        book.load(
+            json!({"account_id":"acct", "vm_id":"slot"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let now = 1_800_000_000_000_i64;
+        let query = |offset: i64, five: f64, seven: f64, active, force, inflight| {
+            let at = now + offset;
+            let probe = json!({
+                "ok":true, "limits_present":true, "usage_status":200,
+                "probed_at":window::iso(at as f64),
+                "five_hour":{"utilization":five, "resets_at":window::iso((now + 3600000) as f64)},
+                "seven_day":{"utilization":seven, "resets_at":window::iso((now + 86400000) as f64)}
+            });
+            let opts = OauthIngestOpts {
+                started_at: Some(json!(at - 10)),
+                active_calibration: active,
+                force_reconcile: force,
+                inflight,
+                ..Default::default()
+            };
+            let (row, result) = book
+                .ingest_oauth_usage("acct", &probe, &opts, at as f64)
+                .unwrap();
+            let snapshot = crate::cp_wire::p10live::format_account(&row, None, inflight, at as f64);
+            let quota = vm2_panel::handlers::slots::quota::quota_from_account(
+                Some(&snapshot),
+                None,
+                at as f64,
+            );
+            (quota, result.calibration)
+        };
+        query(0, 0.12, 0.32, false, false, 0.0);
+        let (q, _) = query(100, 0.55, 0.38, false, false, 0.0);
+        assert_eq!(q["utilization_5h"], 0.55);
+        assert_eq!(q["utilization_7d"], 0.38);
+        let (q, cal) = query(200, 0.0, 0.35, true, false, 0.0);
+        assert_eq!(q["utilization_5h"], 0.55);
+        assert_eq!(q["utilization_7d"], 0.35);
+        assert_eq!(cal["reconciled"], false);
+        assert_eq!(cal["can_force_reconcile"], true);
+        assert_eq!(cal["retained_windows"][0]["reason"], "settle_window");
+        let (q, cal) = query(300, 0.0, 0.36, true, true, 1.0);
+        assert_eq!(cal["retained_windows"][0]["reason"], "inflight");
+        assert_eq!(q["utilization_5h"], 0.55);
+        let (q, cal) = query(400, 0.0, 0.36, true, true, 0.0);
+        assert_eq!(cal["reconciled_windows"], json!(["5h", "7d"]));
+        assert_eq!(q["utilization_5h"], 0);
+        let (q, cal) = query(350, 0.68, 0.42, true, true, 0.0);
+        assert_eq!(cal["retained_windows"][0]["reason"], "newer_headers");
+        assert_eq!(q["utilization_5h"], 0);
+        assert_eq!(q["utilization_7d"], 0.36);
+        let mut row = book.account("acct").unwrap();
+        let sample = QuotaSample {
+            used_pct: 100.0,
+            sampled_ms: (now + 500) as u64,
+            reset_ms: Some((now + 600) as u64),
+        };
+        merge_passive_windows(&mut row, [Some(sample), None], (now + 600) as f64);
+        assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0);
+        row.get_mut("unified").unwrap()["reset_boundaries"] =
+            json!({"5h":{"at_ms":now+510,"generation":1}});
+        merge_passive_windows(&mut row, [Some(sample), None], (now + 550) as f64);
+        assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0);
+    }
+
+    #[test]
+    fn codex_runtime_delete_after_import_warns_on_db_error_and_publishes_on_ok() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingSink {
+            invalidations: Mutex<Vec<vm2_core::Invalidation>>,
+        }
+        impl vm2_core::InvalidationSink for RecordingSink {
+            fn publish(&self, inv: &vm2_core::Invalidation) {
+                self.invalidations.lock().unwrap().push(inv.clone());
+            }
+        }
+
+        let logs = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        let sink = RecordingSink::default();
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!handle_codex_runtime_delete_after_import(
+                "vm-pkg-err",
+                Err("pg connection refused"),
+                &sink,
+            ));
+            assert!(
+                sink.invalidations.lock().unwrap().is_empty(),
+                "DB delete error must not publish cache invalidation"
+            );
+
+            let ok_committed = vm2_core::Committed::new(
+                true,
+                vm2_core::Invalidation::prefixes(["codex_slot_runtime"]),
+            );
+            assert!(handle_codex_runtime_delete_after_import::<&str>(
+                "vm-pkg-ok",
+                Ok(ok_committed),
+                &sink,
+            ));
+            assert_eq!(
+                sink.invalidations.lock().unwrap().len(),
+                1,
+                "successful delete must publish cache invalidation"
+            );
+        });
+
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured.contains("WARN"),
+            "expected WARN log on DB delete error, got: {captured}"
+        );
+        assert!(
+            captured.contains("vm-pkg-err"),
+            "expected vm_id in WARN log, got: {captured}"
+        );
+        assert!(
+            captured.contains("pg connection refused"),
+            "expected error detail in WARN log, got: {captured}"
+        );
+        assert!(
+            !captured.contains("vm-pkg-ok"),
+            "successful delete must not emit warning, got: {captured}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod slot_release_tests {
+    use super::{PendingSlotReleases, RetryStep, retry_with_backoff};
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn pg_down(_: &str) -> Result<(), String> {
+        Err("pg connection refused".into())
+    }
+
+    /// Round 5 P2 ①: a failed `mark_inactive` queues the release; once PG is back the retry
+    /// gives the row back and the queue is empty.
+    #[test]
+    fn a_failed_release_is_retried_until_pg_is_back() {
+        let q = PendingSlotReleases::new();
+        let generation = q.release("vm-01", pg_down).expect("queued");
+        assert!(q.is_pending("vm-01"));
+        assert_eq!(q.retry_step("vm-01", generation, pg_down), RetryStep::Again);
+        assert!(q.is_pending("vm-01"));
+        let marked = Cell::new(0);
+        let step = q.retry_step("vm-01", generation, |id| {
+            assert_eq!(id, "vm-01");
+            marked.set(marked.get() + 1);
+            Ok::<(), String>(())
+        });
+        assert_eq!((step, marked.get()), (RetryStep::Done, 1));
+        assert!(!q.is_pending("vm-01"));
+        // A release PG takes at once queues nothing.
+        assert_eq!(q.release("vm-02", |_| Ok::<(), String>(())), None);
+        assert!(!q.is_pending("vm-02"));
+    }
+
+    /// Round 5 P2 ②: the slot is activated again before the retry runs: the old release is
+    /// cancelled and never marks the new live row inactive, not even after a newer release of
+    /// the same id is queued.
+    #[test]
+    fn a_reactivated_slot_cancels_the_pending_release() {
+        let q = PendingSlotReleases::new();
+        let old = q.release("gemini:vm-01", pg_down).expect("queued");
+        q.cancel("gemini:vm-01");
+        assert!(!q.is_pending("gemini:vm-01"));
+        let marked = Cell::new(false);
+        let mark = |_: &str| {
+            marked.set(true);
+            Ok::<(), String>(())
+        };
+        assert_eq!(
+            q.retry_step("gemini:vm-01", old, mark),
+            RetryStep::Cancelled
+        );
+        assert!(!marked.get());
+        // The new row is rolled back too and that release fails as well: only its own
+        // generation may give it back.
+        let new = q.release("gemini:vm-01", pg_down).expect("queued");
+        assert_ne!(new, old);
+        assert_eq!(
+            q.retry_step("gemini:vm-01", old, mark),
+            RetryStep::Cancelled
+        );
+        assert!(!marked.get());
+        assert!(q.is_pending("gemini:vm-01"));
+        assert_eq!(q.retry_step("gemini:vm-01", new, mark), RetryStep::Done);
+        assert!(marked.get());
+        assert!(!q.is_pending("gemini:vm-01"));
+    }
+
+    /// The retry task backs off and stops once the step is done or cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_task_runs_until_settled() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        retry_with_backoff(Arc::new(move || {
+            if c.fetch_add(1, Ordering::SeqCst) < 2 {
+                RetryStep::Again
+            } else {
+                RetryStep::Done
+            }
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        retry_with_backoff(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            RetryStep::Cancelled
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+#[path = "p6r_passive_tests.rs"]
+mod passive_header_tests;

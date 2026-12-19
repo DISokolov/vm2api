@@ -289,6 +289,7 @@ const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("o3-mini-2025-01-31", "o3-mini"),
     ("o3-pro-2025-06-10", "o3-pro"),
     ("o4-mini-2025-04-16", "o4-mini"),
+    ("gemini-4-helium", "gemini-helium"),
 ];
 
 pub fn lookup_builtin_alias(id: &str) -> Option<&'static str> {
@@ -437,11 +438,37 @@ fn strip_preview_suffix(s: &str) -> &str {
     s
 }
 
-/// Strip Antigravity thinking/effort variants and `-preview(-MM-DD)?` up to 3 passes (`price-catalog.mjs:116-124`).
+/// Strip Antigravity thinking/effort variants (dash or parenthesized) and `-preview(-MM-DD)?` up to 3 passes (`price-catalog.mjs:116-124`).
 fn strip_antigravity_variants(id: &str) -> String {
     let mut cur = id.to_owned();
     for _ in 0..3 {
         let mut next: &str = &cur;
+        if let Some(open) = next.rfind('(')
+            && next.ends_with(')')
+            && open > 0
+        {
+            let inner = next[open + 1..next.len() - 1].trim();
+            if matches!(
+                inner,
+                "minimal"
+                    | "min"
+                    | "low"
+                    | "medium"
+                    | "med"
+                    | "high"
+                    | "xhigh"
+                    | "extra-high"
+                    | "extra_high"
+                    | "max"
+                    | "ultra"
+                    | "auto"
+                    | "adaptive"
+                    | "none"
+                    | "off"
+            ) {
+                next = next[..open].trim();
+            }
+        }
         for suf in [
             "-thinking",
             "-minimal",
@@ -2024,16 +2051,11 @@ fn google_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
             ("gemini-3.6-flash", gemini_spec(0.5, 3.0, 0.05, None)),
             ("gemini-3.7-flash", gemini_spec(0.5, 3.0, 0.05, None)),
             ("gemini-3.8-flash", gemini_spec(0.5, 3.0, 0.05, None)),
-            (
-                "gemini-4-neon",
-                gemini_spec(2.0, 12.0, 0.2, Some((4.0, 18.0, 0.4))),
-            ),
-            (
-                "gemini-4-argon",
-                gemini_spec(1.25, 10.0, 0.125, Some((2.5, 15.0, 0.25))),
-            ),
+            ("gemini-4-neon", gemini_spec(3.0, 15.0, 0.15, None)),
+            ("gemini-4-argon", gemini_spec(4.0, 20.0, 0.2, None)),
             ("gemini-4-carbon", gemini_spec(4.0, 20.0, 0.2, None)),
-            ("gemini-4-hydrogen", gemini_spec(0.5, 3.0, 0.05, None)),
+            ("gemini-4-hydrogen", gemini_spec(1.5, 7.5, 0.075, None)),
+            ("gemini-helium", gemini_spec(1.5, 7.5, 0.075, None)),
         ];
         rows.iter().cloned().collect()
     })
@@ -2806,9 +2828,8 @@ fn fill_gaps(
         if price.image.is_none() && b.image.is_some() {
             price.image = b.image;
         }
-        if price.tiers.is_empty() && !b.tiers.is_empty() {
-            price.tiers = b.tiers.clone();
-        }
+        // Do not backfill builtin.tiers onto models.dev or admin overrides:
+        // omitting tiers in those layers represents flat pricing (`price-catalog.mjs:470-471`).
     }
     for m in MODE_NAMES {
         if price.modes.contains_key(m) {
@@ -3712,11 +3733,11 @@ mod tests {
     fn pricing_builtin_counts_aliases_and_decorations_match_node_ssot() {
         assert_eq!(anthropic_builtin_map().len(), 26);
         assert_eq!(openai_builtin_map().len(), 59);
-        assert_eq!(google_builtin_map().len(), 17);
-        assert_eq!(BUILTIN_ALIASES.len(), 47);
+        assert_eq!(google_builtin_map().len(), 18);
+        assert_eq!(BUILTIN_ALIASES.len(), 48);
 
         let cat = PriceCatalog::new();
-        assert_eq!(cat.list_catalog(0).len(), 26 + 59 + 17);
+        assert_eq!(cat.list_catalog(0).len(), 26 + 59 + 18);
 
         // Family & dated aliases + vendor/bracket/ag-/variant/preview decorations
         assert_eq!(cat.resolve_price("fable", 0).unwrap().id, "claude-fable-5");
@@ -3914,11 +3935,11 @@ mod tests {
                     "name": "Hydrogen",
                     "context": 1000000,
                     "price": {
-                        "input": 1.5,
-                        "output": 7.5,
-                        "cache_read": 0.075,
-                        "cache_5m": 1.5,
-                        "cache_1h": 1.5
+                        "input": 2.0,
+                        "output": 8.0,
+                        "cache_read": 0.1,
+                        "cache_5m": 2.0,
+                        "cache_1h": 2.0
                     }
                 }
             }
@@ -3926,8 +3947,8 @@ mod tests {
         cat.update_from_settings_json(None, Some(&persisted_md));
         let hydro = cat.resolve_price("gemini-4-hydrogen", 0).unwrap();
         assert_eq!(hydro.source, "models.dev");
-        close(hydro.price.cache_5m, 1.5);
-        close(hydro.price.cache_1h, 1.5);
+        close(hydro.price.cache_5m, 2.0);
+        close(hydro.price.cache_1h, 2.0);
         let entry = cat
             .list_catalog(0)
             .into_iter()
@@ -4100,8 +4121,27 @@ mod tests {
         close(carbon_oauth.total_cost, 84.6);
         close(carbon_oauth.actual_cost, round8(84.6 * 1.5));
 
-        // Non-carbon Gemini stays 1× on OAuth, and >200K activates long tier
-        let long_neon = cat.calculate_cost(
+        // Non-carbon Gemini stays 1× on OAuth; `gemini-3-pro` >200K activates long tier
+        let long_g3 = cat.calculate_cost(
+            "gemini-3-pro",
+            &UnifiedPricingInput {
+                input_tokens: 300_000,
+                cache_creation_tokens: 100_000,
+                channel: PricingChannelContext {
+                    via: None,
+                    auth_method: Some("oauth".to_owned()),
+                },
+                ..Default::default()
+            },
+            1.0,
+            0,
+        );
+        assert!(long_g3.long_context);
+        close(long_g3.input_cost, 1.2);
+        close(long_g3.cache_creation_cost, 0.4);
+
+        // Gemini 4 Neon/Argon/Hydrogen are flat-priced (no >200K tiers) and stay 1× on OAuth
+        let flat_neon = cat.calculate_cost(
             "gemini-4-neon",
             &UnifiedPricingInput {
                 input_tokens: 300_000,
@@ -4115,9 +4155,9 @@ mod tests {
             1.0,
             0,
         );
-        assert!(long_neon.long_context);
-        close(long_neon.input_cost, 1.2);
-        close(long_neon.cache_creation_cost, 0.4);
+        assert!(!flat_neon.long_context);
+        close(flat_neon.input_cost, 0.9);
+        close(flat_neon.cache_creation_cost, 0.3);
     }
 
     #[test]
@@ -4386,5 +4426,131 @@ mod tests {
             strip_preview_suffix("中文模型🎉-preview-05-06"),
             "中文模型🎉"
         );
+    }
+
+    #[test]
+    fn pricing_gemini_4_builtin_rates_match_node_and_stay_flat_above_200k() {
+        let cat = PriceCatalog::new();
+        for (model, exp_in, exp_out, exp_cr) in [
+            ("gemini-4-neon", 3.0, 15.0, 0.15),
+            ("gemini-4-argon", 4.0, 20.0, 0.2),
+            ("gemini-4-hydrogen", 1.5, 7.5, 0.075),
+            ("gemini-helium", 1.5, 7.5, 0.075),
+            ("gemini-Helium", 1.5, 7.5, 0.075),
+            ("gemini-4-helium", 1.5, 7.5, 0.075),
+            ("gemini-4-Helium-high", 1.5, 7.5, 0.075),
+            ("gemini-4-helium(xhigh)", 1.5, 7.5, 0.075),
+        ] {
+            let resolved = cat.resolve_price(model, 0).expect(model);
+            assert_eq!(resolved.source, "builtin");
+            assert!(
+                resolved.price.tiers.is_empty(),
+                "{model} must have flat pricing (no tiers)"
+            );
+            close(resolved.price.input, exp_in);
+            close(resolved.price.output, exp_out);
+            close(resolved.price.cache_read, exp_cr);
+            close(resolved.price.cache_5m, exp_in);
+            close(resolved.price.cache_1h, exp_in);
+
+            let res = cat.calculate_cost(
+                model,
+                &UnifiedPricingInput {
+                    input_tokens: 300_000,
+                    output_tokens: 100_000,
+                    cache_read_tokens: 100_000,
+                    ..Default::default()
+                },
+                1.0,
+                0,
+            );
+            assert!(res.known);
+            assert!(!res.long_context, "{model} must not activate long_context");
+            close(res.input_cost, round8(usd(300_000, exp_in)));
+            close(res.output_cost, round8(usd(100_000, exp_out)));
+            close(res.cache_read_cost, round8(usd(100_000, exp_cr)));
+        }
+    }
+
+    #[test]
+    fn pricing_fill_gaps_never_backfills_builtin_tiers_onto_models_dev_or_override() {
+        let cat = PriceCatalog::new();
+
+        // 1. models.dev flat entry for a model that has builtin tiers (`gemini-3-pro` >200K)
+        let md_flat = json!({
+            "fetched_at": "2026-12-17T00:00:00.000Z",
+            "status": "ok",
+            "google": {
+                "gemini-3-pro": {
+                    "price": {
+                        "input": 2.5,
+                        "output": 12.5,
+                        "cache_read": 0.25,
+                        "cache_5m": 2.5,
+                        "cache_1h": 2.5
+                    }
+                }
+            }
+        });
+        cat.update_from_settings_json(None, Some(&md_flat));
+        let md_res = cat.resolve_price("gemini-3-pro", 0).unwrap();
+        assert_eq!(md_res.source, "models.dev");
+        assert!(
+            md_res.price.tiers.is_empty(),
+            "models.dev flat price must not inherit builtin.tiers"
+        );
+        let md_cost = cat.calculate_cost(
+            "gemini-3-pro",
+            &UnifiedPricingInput {
+                input_tokens: 300_000,
+                output_tokens: 100_000,
+                ..Default::default()
+            },
+            1.0,
+            0,
+        );
+        assert!(!md_cost.long_context);
+        close(md_cost.input_cost, round8(usd(300_000, 2.5)));
+        close(md_cost.output_cost, round8(usd(100_000, 12.5)));
+
+        // 2. Admin flat override on `claude-haiku-5-5` (builtin has >100K tier + web_search per_call)
+        // must stay flat (no tiers backfilled) while STILL inheriting `per_call`.
+        cat.update_from_settings_json(
+            Some(&json!({
+                "anthropic/claude-haiku-5-5": {
+                    "input": 0.2,
+                    "output": 1.0,
+                    "cache_read": 0.02
+                }
+            })),
+            None,
+        );
+        let ov_res = cat.resolve_price("claude-haiku-5-5", 0).unwrap();
+        assert_eq!(ov_res.source, "override");
+        assert!(
+            ov_res.price.tiers.is_empty(),
+            "flat override must not inherit builtin.tiers"
+        );
+        assert_eq!(
+            ov_res.price.per_call,
+            Some(PerCallRates {
+                web_search: Some(0.01)
+            }),
+            "fill_gaps must still backfill per_call from builtin"
+        );
+        let ov_cost = cat.calculate_cost(
+            "claude-haiku-5-5",
+            &UnifiedPricingInput {
+                input_tokens: 150_000,
+                output_tokens: 10_000,
+                web_search_requests: 2,
+                ..Default::default()
+            },
+            1.0,
+            0,
+        );
+        assert!(!ov_cost.long_context);
+        close(ov_cost.input_cost, round8(usd(150_000, 0.2)));
+        close(ov_cost.web_search_cost, 0.02);
     }
 }

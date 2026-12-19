@@ -80,6 +80,9 @@ fn backend_node_weight_tier_clamping_and_auto_mode() {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     assert_eq!(n.effective_base_weight_tier(), 1);
     n.weight_tier = 99;
@@ -113,6 +116,9 @@ fn backend_node_anthropic_prompt_eligibility() {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     assert!(make(NodeType::ClaudeVm, Provider::Anthropic, None).is_anthropic_prompt_eligible());
     assert!(!make(NodeType::CodexVm, Provider::Openai, None).is_anthropic_prompt_eligible());
@@ -604,7 +610,7 @@ fn sticky_ssot_fields_backward_compat_and_defaults() {
 #[test]
 fn phase1_pure_rust_ssot_telemetry_live_snapshot_and_idle_first_contracts() {
     let pool_default: PoolConfig = serde_json::from_str(r#"{"id":"pool_idle_def"}"#).unwrap();
-    assert_eq!(pool_default.unbound_idle_first_window_seconds, 3_600);
+    assert_eq!(pool_default.unbound_idle_first_window_seconds, 300);
 
     let pool_disabled: PoolConfig =
         serde_json::from_str(r#"{"id":"pool_idle_off","unbound_idle_first_window_seconds":0}"#)
@@ -802,9 +808,15 @@ fn three_pool_two_state_and_strategy_contract_serde() {
         r#""unavailable""#
     );
 
-    // RestrictReason exact snake_case wire names (including rate_limited_429)
+    // RestrictReason exact snake_case wire names (including rate_limited_429 and the
+    // saturation-split codes; concurrency_full keeps the #4167 panel-side string so
+    // both sides agree on one wire name)
     for (variant, wire) in [
         (RestrictReason::SeatsFull, r#""seats_full""#),
+        (RestrictReason::ConcurrencyFull, r#""concurrency_full""#),
+        (RestrictReason::SessionsFull, r#""sessions_full""#),
+        (RestrictReason::RpmFull, r#""rpm_full""#),
+        (RestrictReason::KernelBusy, r#""kernel_busy""#),
         (RestrictReason::RateLimited429, r#""rate_limited_429""#),
         (RestrictReason::QuotaGateReached, r#""quota_gate_reached""#),
         (
@@ -1288,6 +1300,9 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
 
     // Live reset overrides stale static auto_weight_tier=1

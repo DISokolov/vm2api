@@ -27,9 +27,66 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.18-crag-6.0.34",
+        label: Some("6.0.34（推荐）macOS 槽位对 Claude Code 和遥测按 macOS 呈现，修复语言环境告警"),
+        size: 204591824,
+        manifest_sha256: "5d627c7f4bdae520bbdcd65e3cee118c99c2bcd9fadfc0108fd4380393c0fdc7",
+        sha256: "ff2c2a64d6166eacd11c9a4b81ae64075331b656b9114b037a7afd8ff3a4fa85",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.18-crag-6.0.33",
+        label: Some(
+            "6.0.33 保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求",
+        ),
+        size: 204534772,
+        manifest_sha256: "c7b59918717498d10ca7b107b0c37fd223133e068f308a163d9b8b9b4db07ba9",
+        sha256: "82469721640508cfd05b06bc4fbe4a4df376efdc22bd0f9d3f6ec5a42c788249",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.32",
+        label: Some("6.0.32 提示词时区和语言优先使用当前 VM 配置"),
+        size: 204488799,
+        manifest_sha256: "f2dfe07ffa2f6b5a587fec9659ee009c0b46f0047d07dfdc97715d22367b0029",
+        sha256: "cd5ad217fb2d00029e1e6bfa80b6bf7d23cbd0b78c9b95ea5ccce6d962e652c5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.31",
+        label: Some("6.0.31 工作目录仅取自调用方，缺失的系统环境字段由当前槽位补齐"),
+        size: 204487071,
+        manifest_sha256: "753cd438c59dbf23372f6daa32bb3ebc5774d0cc801f36d925ddaa2c4e33cd09",
+        sha256: "4d34986146fb3e9ebddfbc3032dafdf564493f1902110ff3f64a1e2aa5756bec",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.30",
+        label: Some(
+            "6.0.30 CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径",
+        ),
+        size: 204485881,
+        manifest_sha256: "be627a14373acf4e2ce02ef3f37ede85308ba7ed8236d0860b1d5a4f5e525419",
+        sha256: "1ae6955087a866f24299d0b70465c23546aecdc2430dd82ef0f42963d1fd4985",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.29",
+        label: Some(
+            "6.0.29 伴生 PTY 遥测独立配置/OAuth 隔离、DSR 转义边界修复、冷启动遥测回执门控（12s）与空闲脏内存自动轮转守卫（crag#111），密钥零轮换",
+        ),
+        size: 204309855,
+        manifest_sha256: "1b1bdbdffdefb4482fe121d264ecb24c7f4f4ab1a855341123b1d21a3c15e1af",
+        sha256: "b1438b0b03bd2821fa06ec795b42126232f1c3477a30f5905c7a8a5a4d3960ae",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.28",
+        label: Some(
+            "6.0.28 对齐 CC 2.1.337 1:1 线协议、上下文压缩与伴生 PTY 原生 TUI 遥测（crag#109，联动 #4377/#4378），密钥零轮换",
+        ),
+        size: 204283760,
+        manifest_sha256: "b26cc5bff45309af9088ec7c856314d329e17217a6ef8a7d41574bc466ad9d10",
+        sha256: "f2c0efe1b08d9a0f6080b569b2036113c1ec4480ff4d75d4d029b5f342893532",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.16-crag-6.0.27",
         label: Some(
-            "6.0.27（推荐）修复 # Environment 型号句带点版本号截断（#4153）与 count_tokens 剥离 tool-provenance beta（#4056，crag#108），密钥零轮换",
+            "6.0.27 修复 # Environment 型号句带点版本号截断（#4153）与 count_tokens 剥离 tool-provenance beta（#4056，crag#108），密钥零轮换",
         ),
         size: 204074693,
         manifest_sha256: "23adada8ffff388fad10cd059a808a1741311cf7d9867b5714916566c3bd7a0f",

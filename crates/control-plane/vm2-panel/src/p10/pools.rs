@@ -183,12 +183,13 @@ const SYSTEM_PROMPT_MAX_BYTES: usize = 64 * 1024;
 const MAX_FALLBACK_DEPTH: usize = 3;
 const VALID_PROVIDER_SCOPES: [&str; 5] = ["anthropic", "openai", "google", "api", "mixed"];
 const VALID_POOL_ROLES: [&str; 5] = ["primary", "standard", "overflow", "downgrade", "dedicated"];
-const VALID_INTRA_TIER: [&str; 5] = [
+const VALID_INTRA_TIER: [&str; 6] = [
     "least_inflight_swrr",
     "balanced",
     "fill",
     "cache_first",
     "ordered",
+    "inherit",
 ];
 const VALID_OVERFLOW_POLICIES: [&str; 3] = ["spill_immediately", "wait_then_spill", "strict"];
 const VALID_PROMPT_MODES: [&str; 6] = [
@@ -218,7 +219,7 @@ fn default_of(k: &str) -> Value {
         "provider_scope" => json!("mixed"),
         "pool_role" => json!("standard"),
         "sort_order" | "session_busy_wait_ms" => json!(0),
-        "intra_tier_strategy" => json!("least_inflight_swrr"),
+        "intra_tier_strategy" => json!("inherit"),
         "session_queue_max" => json!(16),
         "session_queue_timeout_ms" => json!(60000),
         "queue_wait_ms" => json!(15000),
@@ -376,6 +377,52 @@ fn clamp_default_int(raw: Option<&Value>, min: f64, max: f64, fallback: f64) -> 
     }
 }
 
+/// `validateAndNormalizePoolInput` helper for `intra_tier_strategy`: new pools default to
+/// `"inherit"`, PATCH preserves existing values when omitted, and `null`/`""`/case-insensitive
+/// `"inherit"` normalize to `"inherit"`.
+fn normalize_intra_tier_strategy_input(
+    raw: Option<&Value>,
+    existing: Option<&Value>,
+) -> Result<String, PoolErr> {
+    if let Some(v) = raw {
+        if v.is_null() {
+            return Ok("inherit".to_owned());
+        }
+        let Some(raw_str) = v.as_str() else {
+            let shown = js_str(v);
+            return Err(bad(
+                "invalid_intra_tier_strategy",
+                format!("不支持的 intra_tier_strategy: {shown}"),
+            ));
+        };
+        let trimmed = js_trim(raw_str);
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+            return Ok("inherit".to_owned());
+        }
+        if VALID_INTRA_TIER.contains(&trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(bad(
+            "invalid_intra_tier_strategy",
+            format!("不支持的 intra_tier_strategy: {trimmed}"),
+        ));
+    }
+    let fallback = nn(existing)
+        .map(to_js_string)
+        .unwrap_or_else(|| "inherit".to_owned());
+    let trimmed = js_trim(&fallback);
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok("inherit".to_owned());
+    }
+    if VALID_INTRA_TIER.contains(&trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    Err(bad(
+        "invalid_intra_tier_strategy",
+        format!("不支持的 intra_tier_strategy: {trimmed}"),
+    ))
+}
+
 /// `validateAndNormalizePoolInput(body, { existing, routing })` → the normalized input object.
 pub fn validate_pool_input(
     body: &Value,
@@ -459,10 +506,9 @@ pub fn validate_pool_input(
         Ok(v)
     };
     let pool_role = pick_enum("pool_role", &VALID_POOL_ROLES, "invalid_pool_role")?;
-    let intra_tier_strategy = pick_enum(
-        "intra_tier_strategy",
-        &VALID_INTRA_TIER,
-        "invalid_intra_tier_strategy",
+    let intra_tier_strategy = normalize_intra_tier_strategy_input(
+        has("intra_tier_strategy").then(|| &raw["intra_tier_strategy"]),
+        ex("intra_tier_strategy"),
     )?;
     let session_overflow_policy = pick_enum(
         "session_overflow_policy",
@@ -1512,6 +1558,10 @@ fn saturation_node_count(node: &Value, keys: &[&str]) -> Option<f64> {
 /// both the seat book (`active_sessions < max_sessions`) and primary-session book
 /// (`active_primary_sessions < max_primary_sessions`, when bounded) are demonstrably below
 /// their caps while in-flight requests have reached the enforced concurrency cap.
+///
+/// Since the scheduler saturation split (per-condition restrict reasons), a live node that
+/// is concurrency-saturated already reports `concurrency_full` itself and never reports the
+/// collapsed `seats_full`; the rewrite below only fires on legacy single-reason snapshots.
 pub fn attribute_saturation(reasons: Option<&Value>, node: Option<&Value>) -> Vec<String> {
     let mut list: Vec<String> = reasons
         .and_then(Value::as_array)
@@ -1520,6 +1570,12 @@ pub fn attribute_saturation(reasons: Option<&Value>, node: Option<&Value>) -> Ve
     let Some(idx) = list.iter().position(|r| r == "seats_full") else {
         return list;
     };
+    // Split-cause snapshot: the kernel already names its saturation causes; keep them as-is.
+    if list.iter().any(|r| {
+        r == "concurrency_full" || r == "sessions_full" || r == "rpm_full" || r == "kernel_busy"
+    }) {
+        return list;
+    }
     let Some(node) = node else {
         return list;
     };
@@ -1685,8 +1741,13 @@ fn two_state(
     }
     let mut reasons = Vec::new();
     if let Some((_, reason)) = penalty {
-        reasons.push(if reason.to_lowercase().contains("quota") {
+        let r = reason.to_lowercase();
+        // Upstream overload (529 / "no capacity" 503) is provider-level, not a per-account
+        // rate limit: badge it as upstream overload so the panel does not read 429 限流.
+        reasons.push(if r.contains("quota") {
             "quota_gate_reached"
+        } else if r.contains("overloaded") || r.contains("529") {
+            "upstream_overloaded"
         } else {
             "rate_limited_429"
         });
@@ -2784,9 +2845,9 @@ async fn pool_presets_reset(State(state): State<PanelState>) -> Response {
                     .execute(
                         "INSERT INTO scheduler_pools (
                            id, slug, name, description, enabled, provider_scope, sort_order,
-                           system_prompt_mode, system_prompt_preset, system_prompt_text,
+                           intra_tier_strategy, system_prompt_mode, system_prompt_preset, system_prompt_text,
                            allowed_models_json, prompt_mask_mode, created_at, updated_at
-                         ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, '', '[]', $9, $10, $11)
+                         ) VALUES ($1, $2, $3, $4, 1, $5, $6, 'inherit', $7, $8, '', '[]', $9, $10, $11)
                          ON CONFLICT (id) DO NOTHING",
                         &[
                             &p.id,
@@ -3110,5 +3171,144 @@ async fn pool_members(
             )
         }
         Err(e) => pool_failure(&e, "update_members_failed"),
+    }
+}
+
+#[cfg(test)]
+mod saturation_attribute_tests {
+    use super::attribute_saturation;
+    use serde_json::json;
+
+    /// Legacy collapsed snapshot (pre-split): `seats_full` with full concurrency
+    /// evidence still gets renamed to `concurrency_full` (#4167 behavior unchanged).
+    #[test]
+    fn legacy_single_seats_full_still_renamed() {
+        let reasons = json!(["seats_full"]);
+        let node = json!({
+            "active_sessions": 1, "max_sessions": 20,
+            "active_primary_sessions": 1, "max_primary_sessions": 20,
+            "in_flight": 8, "max_concurrency": 8
+        });
+        assert_eq!(
+            attribute_saturation(Some(&reasons), Some(&node)),
+            vec!["concurrency_full"]
+        );
+    }
+
+    /// Legacy snapshot with a genuinely full seat book keeps `seats_full`.
+    #[test]
+    fn legacy_full_seat_book_keeps_seats_full() {
+        let reasons = json!(["seats_full"]);
+        let node = json!({
+            "active_sessions": 20, "max_sessions": 20,
+            "in_flight": 1, "max_concurrency": 8
+        });
+        assert_eq!(
+            attribute_saturation(Some(&reasons), Some(&node)),
+            vec!["seats_full"]
+        );
+    }
+
+    /// Split snapshot (post-split): the kernel already names its saturation causes,
+    /// so a co-reported `seats_full` is a real seat-book condition and must NOT be
+    /// rewritten (would otherwise produce two `concurrency_full` entries).
+    #[test]
+    fn split_snapshot_is_never_rewritten() {
+        let reasons = json!(["concurrency_full", "seats_full"]);
+        let node = json!({
+            "active_sessions": 1, "max_sessions": 20,
+            "active_primary_sessions": 1, "max_primary_sessions": 20,
+            "in_flight": 8, "max_concurrency": 8
+        });
+        assert_eq!(
+            attribute_saturation(Some(&reasons), Some(&node)),
+            vec!["concurrency_full", "seats_full"]
+        );
+    }
+
+    /// Split snapshot with kernel_busy / rpm_full / sessions_full passes through as-is.
+    #[test]
+    fn split_kernel_busy_rpm_pass_through() {
+        let reasons = json!(["kernel_busy", "rpm_full"]);
+        let node = json!({
+            "active_sessions": 1, "max_sessions": 20,
+            "in_flight": 1, "max_concurrency": 8
+        });
+        assert_eq!(
+            attribute_saturation(Some(&reasons), Some(&node)),
+            vec!["kernel_busy", "rpm_full"]
+        );
+    }
+
+    #[test]
+    fn pool_input_intra_tier_strategy_defaults_to_inherit_preserves_existing_and_validates() {
+        use super::validate_pool_input;
+
+        assert_eq!(
+            vm2_store::repos::scheduler_pools::DEFAULT_INTRA_TIER_STRATEGY,
+            "inherit"
+        );
+        let created =
+            validate_pool_input(&json!({ "name": "New Pool" }), None, &json!({})).unwrap();
+        assert_eq!(created.get("intra_tier_strategy"), Some(&json!("inherit")));
+
+        for raw in [json!(null), json!(""), json!("inherit"), json!(" InHeRiT ")] {
+            let out = validate_pool_input(
+                &json!({ "name": "Inherit Pool", "intra_tier_strategy": raw }),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(
+                out.get("intra_tier_strategy"),
+                Some(&json!("inherit")),
+                "raw={raw}"
+            );
+        }
+
+        for explicit in [
+            "least_inflight_swrr",
+            "balanced",
+            "fill",
+            "cache_first",
+            "ordered",
+        ] {
+            let existing = json!({
+                "name": "Existing",
+                "slug": "existing",
+                "provider_scope": "anthropic",
+                "system_prompt_mode": "inherit_global",
+                "intra_tier_strategy": explicit,
+            });
+            let patched = validate_pool_input(
+                &json!({ "name": "Existing 2" }),
+                Some(&existing),
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(
+                patched.get("intra_tier_strategy"),
+                Some(&json!(explicit)),
+                "must preserve {explicit} when omitted on PATCH"
+            );
+
+            let reset = validate_pool_input(
+                &json!({ "intra_tier_strategy": null }),
+                Some(&existing),
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(reset.get("intra_tier_strategy"), Some(&json!("inherit")));
+        }
+
+        for invalid in [json!("bogus"), json!(123), json!(true)] {
+            let err = validate_pool_input(
+                &json!({ "name": "Bad Pool", "intra_tier_strategy": invalid }),
+                None,
+                &json!({}),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_intra_tier_strategy", "invalid={invalid}");
+        }
     }
 }

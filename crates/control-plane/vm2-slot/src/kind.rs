@@ -1,12 +1,12 @@
 //! Slot kind, runtime kind, KVM mode and slot OS user — ports of
 //! `vm/vm-kind.mjs`, `vm/runtime-kind.mjs`, the mode resolvers of
 //! `vm/custom-os-runtime.mjs:46-114,285-295` and `vm/slot-identity.mjs`.
-//!
-//! Codex/GPT is out of scope for the Rust control plane, but detecting a Codex
-//! record still matters: such a record must be refused, never treated as Claude.
 
 use crate::env::SlotEnv;
-use crate::jscompat_local::json::{JsValue, js_trim};
+use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
+
+/// Container role label (`kin.vm.role`) for legacy Docker Codex slots (`vm/vm-runtime.mjs:742`).
+pub const CODEX_SLOT_ROLE: &str = "codex";
 
 /// `String(v || '')`: falsy → `""`, otherwise `String(v)`.
 pub fn str_or_empty(v: Option<&JsValue>) -> String {
@@ -50,6 +50,13 @@ impl VmKind {
             VmKind::Codex => "openai",
         }
     }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            VmKind::Claude => "claude",
+            VmKind::Codex => "codex",
+        }
+    }
 }
 
 /// `normalizeVmKind(vm)`.
@@ -88,6 +95,30 @@ pub fn normalize_vm_kind(vm: &JsValue) -> VmKind {
 
 pub fn is_codex_vm(vm: &JsValue) -> bool {
     normalize_vm_kind(vm) == VmKind::Codex
+}
+
+/// `stampVmKind(vm, input = vm)` (`vm/vm-kind.mjs:61-75`).
+pub fn stamp_vm_kind(vm: &mut JsObject, input: &JsValue) -> VmKind {
+    let kind = normalize_vm_kind(input);
+    vm.set("platform", kind.platform());
+    vm.set("family", kind.family());
+    match kind {
+        VmKind::Codex => {
+            vm.set("codex_kernel", true);
+            if !matches!(vm.get("codex"), Some(JsValue::Object(_))) {
+                vm.set("codex", JsObject::new());
+            }
+            vm.remove("claude");
+        }
+        VmKind::Claude => {
+            if !matches!(vm.get("claude"), Some(JsValue::Object(_))) {
+                vm.set("claude", JsObject::new());
+            }
+            vm.remove("codex");
+            vm.remove("codex_kernel");
+        }
+    }
+    kind
 }
 
 /// Slot hypervisor kind.
@@ -132,6 +163,28 @@ pub fn is_kvm_runtime(vm: &JsValue) -> bool {
     runtime_kind(vm) == RuntimeKind::Kvm
 }
 
+pub fn is_host_runtime(vm: &JsValue) -> bool {
+    runtime_kind(vm) == RuntimeKind::Host
+}
+
+pub fn is_host_codex_slot(vm: &JsValue) -> bool {
+    is_codex_vm(vm) && is_host_runtime(vm)
+}
+
+/// `usesHostCodexRuntime(vm, { env })` (`vm/runtime-kind.mjs:44-49`).
+/// Host-first Codex execution: all Codex slots run on the host Rust Codex kernel
+/// without requiring a Docker/KVM container unless `KIN_CODEX_REQUIRE_VM=1` opts
+/// legacy `docker`/`kvm` Codex slots back into container checks.
+pub fn uses_host_codex_runtime(vm: &JsValue, env: &SlotEnv) -> bool {
+    if !is_codex_vm(vm) {
+        return false;
+    }
+    if is_host_runtime(vm) {
+        return true;
+    }
+    env.trimmed("KIN_CODEX_REQUIRE_VM") != "1"
+}
+
 pub const CUSTOM_OS_DEFAULT_KERNEL: &str = "crag-debian13";
 pub const CUSTOM_OS_DEBIAN13_KERNEL: &str = "debian-13";
 pub const KVM_MODE_LEGACY: &str = "legacy";
@@ -152,6 +205,21 @@ pub struct ModeOpts {
 pub fn is_crag_debian13_kernel(kernel: &str) -> bool {
     let v = js_trim(kernel).to_lowercase();
     v == CUSTOM_OS_DEFAULT_KERNEL || v == CUSTOM_OS_DEBIAN13_KERNEL
+}
+
+/// The glibc locale a Linux guest of `kernel` can actually load for the slot's
+/// `locale` (`vm.locale` stays the identity / persona language tag). Only the
+/// `crag-debian13` image compiles `en_US.UTF-8`; the other catalog images ship
+/// `C.UTF-8` alone, so any other value set as `LANG` / `LC_ALL` makes
+/// `/bin/bash` print `setlocale: LC_ALL: cannot change locale` on every start.
+pub fn guest_safe_locale(kernel: &str, locale: &str) -> String {
+    let l = js_trim(locale);
+    let norm = l.to_lowercase().replace(['-', '_'], "");
+    match norm.as_str() {
+        "c" | "posix" | "c.utf8" => l.to_string(),
+        "enus.utf8" if is_crag_debian13_kernel(kernel) => l.to_string(),
+        _ => "C.UTF-8".to_string(),
+    }
 }
 
 /// `normalizeKvmMode`.
@@ -354,9 +422,18 @@ pub fn is_valid_slot_username(name: &JsValue) -> bool {
 }
 
 /// `slotUser(vm, mode)`.
+///
+/// Legacy 9p KVM slots created before persona-user support omit `fingerprint.kvm_custom_user`
+/// and stay on `kincli` so existing guest overlays keep mounting `/home/kincli`; newly created
+/// Legacy 9p KVM slots carry `fingerprint.kvm_custom_user = true` and adopt their `kin-computer`
+/// persona username.
 pub fn slot_user(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> String {
     if is_kvm_runtime(vm) && !is_custom_kvm_mode(vm, opts, env) {
-        return DEFAULT_SLOT_USER.into();
+        let legacy_custom_user = vm.get("fingerprint").and_then(|f| f.get("kvm_custom_user"))
+            == Some(&JsValue::Bool(true));
+        if !legacy_custom_user {
+            return DEFAULT_SLOT_USER.into();
+        }
     }
     match vm.get("fingerprint").and_then(|f| f.get("username")) {
         Some(raw) if is_valid_slot_username(raw) => {
@@ -403,5 +480,67 @@ pub fn slot_guest_uid_gid(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> (u32,
         (999, 987)
     } else {
         (1000, 1000)
+    }
+}
+
+#[cfg(test)]
+mod slot_user_tests {
+    use super::*;
+
+    #[test]
+    fn guest_safe_locale_keeps_only_locales_the_guest_image_compiles() {
+        for k in ["ubuntu-24.04", "debian-12", "archlinux", "fedora-41", ""] {
+            assert_eq!(guest_safe_locale(k, "en_US.UTF-8"), "C.UTF-8", "{k}");
+            assert_eq!(guest_safe_locale(k, "zh_CN.UTF-8"), "C.UTF-8", "{k}");
+            assert_eq!(guest_safe_locale(k, "C.UTF-8"), "C.UTF-8", "{k}");
+            assert_eq!(guest_safe_locale(k, "C.utf8"), "C.utf8", "{k}");
+            assert_eq!(guest_safe_locale(k, "POSIX"), "POSIX", "{k}");
+        }
+        for k in ["crag-debian13", "debian-13"] {
+            assert_eq!(guest_safe_locale(k, "en_US.UTF-8"), "en_US.UTF-8", "{k}");
+            assert_eq!(guest_safe_locale(k, "en_US.utf8"), "en_US.utf8", "{k}");
+            assert_eq!(guest_safe_locale(k, "ja_JP.UTF-8"), "C.UTF-8", "{k}");
+            assert_eq!(guest_safe_locale(k, "zh_CN.UTF-8"), "C.UTF-8", "{k}");
+        }
+    }
+
+    #[test]
+    fn slot_user_preserves_legacy_kincli_and_enables_new_kvm_custom_user() {
+        let env = SlotEnv::default();
+        let opts = ModeOpts::default();
+
+        // Existing legacy 9p KVM slot (no kvm_custom_user flag): must stay `kincli`!
+        let old_legacy = JsValue::Object(
+            JsObject::new()
+                .with(
+                    "runtime",
+                    JsValue::Object(JsObject::new().with("type", "kvm")),
+                )
+                .with("kernel", "ubuntu-24.04")
+                .with(
+                    "fingerprint",
+                    JsValue::Object(JsObject::new().with("username", "alexchen")),
+                ),
+        );
+        assert_eq!(slot_user(&old_legacy, &opts, &env), "kincli");
+
+        // Newly created legacy 9p KVM slot (`kvm_custom_user: true`): uses persona username!
+        let new_legacy = JsValue::Object(
+            JsObject::new()
+                .with(
+                    "runtime",
+                    JsValue::Object(JsObject::new().with("type", "kvm")),
+                )
+                .with("kernel", "ubuntu-24.04")
+                .with(
+                    "fingerprint",
+                    JsValue::Object(
+                        JsObject::new()
+                            .with("username", "alexchen")
+                            .with("kvm_custom_user", true),
+                    ),
+                ),
+        );
+        assert_eq!(slot_user(&new_legacy, &opts, &env), "alexchen");
     }
 }

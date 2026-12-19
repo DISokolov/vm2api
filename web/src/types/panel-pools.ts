@@ -8,6 +8,9 @@ export type RestrictReason =
   | 'seats_full'
   | 'rate_limited_429'
   | 'concurrency_full'
+  | 'sessions_full'
+  | 'rpm_full'
+  | 'kernel_busy'
   | 'quota_gate_reached'
   | 'new_sessions_blocked'
   | 'active_hours_rest'
@@ -28,7 +31,12 @@ export type PoolRole =
   'primary' | 'standard' | 'overflow' | 'downgrade' | 'dedicated'
 
 export type IntraTierStrategy =
-  'balanced' | 'fill' | 'cache_first' | 'ordered' | 'least_inflight_swrr'
+  | 'inherit'
+  | 'balanced'
+  | 'fill'
+  | 'cache_first'
+  | 'ordered'
+  | 'least_inflight_swrr'
 
 export type MainPoolLiveSummary = {
   main_pool: MainPoolKind

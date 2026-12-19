@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import {
   useMutation,
   useMutationState,
@@ -26,7 +26,7 @@ import {
   vmCost,
   weeklySplitInfo,
 } from '@/lib/fable-status'
-import { usedPctOf } from '@/lib/format'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import {
   accountStatus,
@@ -39,6 +39,7 @@ import { cacheHitPct } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -194,6 +195,8 @@ export function VmDetailBody({
 
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
+  const [deleteInput, setDeleteInput] = useState('')
+  const deleteInputId = useId()
   const [forceDel, setForceDel] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -380,6 +383,9 @@ export function VmDetailBody({
       })
     },
     onSuccess: async (data) => {
+      setConfirmDel(false)
+      setDeleteInput('')
+      setForceDel(false)
       await completeVmDeletion(
         qc,
         data,
@@ -407,13 +413,6 @@ export function VmDetailBody({
   // 本地代理固定第一。已绑到本槽的留在下拉里，否则正在用它时列表里没有。
   const free = proxiesForVmBind(pool, id, 5, vm.node_id ?? null)
   const bindTarget = pickBindTarget(bindId, free)
-  const quotaSrc = {
-    utilization_5h: acc.utilization_5h ?? vm.utilization_5h,
-    utilization_7d: acc.utilization_7d ?? vm.utilization_7d,
-    codex_usage: (acc.codex_usage as Vm['codex_usage']) || vm.codex_usage,
-  }
-  const u5 = usedPctOf(quotaSrc, '5h')
-  const u7 = usedPctOf(quotaSrc, '7d')
   const tierKey = claudeTier(vm).key
   const now = useNow()
   const cost = vmCost(vm)
@@ -601,8 +600,6 @@ export function VmDetailBody({
             acc={acc}
             proxy={proxy}
             dash={EMPTY_DASH}
-            u5={u5}
-            u7={u7}
             now={now}
             cost={cost}
             split={split}
@@ -619,8 +616,6 @@ export function VmDetailBody({
             dash={EMPTY_DASH}
             credType={credType}
             officialCc={officialCc}
-            u5={u5}
-            u7={u7}
             tierKey={tierKey}
             todayReadCache={todayReadCache}
             todayWriteCache={todayWriteCache}
@@ -782,36 +777,83 @@ export function VmDetailBody({
         <ConfirmDialog
           open={confirmDel}
           onOpenChange={(open) => {
+            if (!open && remove.isPending) return
             setConfirmDel(open)
-            if (!open) setForceDel(false)
+            if (!open) {
+              setDeleteInput('')
+              setForceDel(false)
+            }
           }}
-          title={`删除 ${id}`}
+          title={confirmDel ? `删除 ${id}` : ''}
           desc={
-            <>
-              <p>删除槽位不可恢复。</p>
-              <DeleteActiveVmHint
-                target={vm}
-                vms={slotList}
-                force={forceDel && !!nodeGone}
-              />
-            </>
+            confirmDel ? (
+              <>
+                <p>删除槽位不可恢复。</p>
+                <DeleteActiveVmHint
+                  target={vm}
+                  vms={slotList}
+                  force={forceDel && !!nodeGone}
+                />
+              </>
+            ) : (
+              ''
+            )
           }
-          confirmText={deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除'}
+          confirmText={
+            deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除槽位'
+          }
           cancelBtnText='取消'
           destructive
-          disabled={deletePlan.kind === 'blocked'}
+          disabled={deletePlan.kind === 'blocked' || deleteInput.trim() !== id}
           isLoading={remove.isPending}
           handleConfirm={() => {
-            if (!remove.isPending && deletePlan.kind !== 'blocked') {
+            if (
+              !remove.isPending &&
+              deletePlan.kind !== 'blocked' &&
+              deleteInput.trim() === id
+            ) {
               remove.mutate(forceDel && !!nodeGone)
             }
           }}
         >
-          <NodeGoneDeleteOption
-            gone={nodeGone}
-            checked={forceDel}
-            onCheckedChange={setForceDel}
-          />
+          {confirmDel ? (
+            <>
+              <NodeGoneDeleteOption
+                gone={nodeGone}
+                checked={forceDel}
+                onCheckedChange={setForceDel}
+              />
+              <div className='space-y-1.5'>
+                <Label
+                  htmlFor={deleteInputId}
+                  className='text-xs text-muted-foreground'
+                >
+                  输入槽位 ID{' '}
+                  <code className='font-mono text-foreground'>{id}</code>{' '}
+                  确认删除
+                </Label>
+                <Input
+                  id={deleteInputId}
+                  autoComplete='off'
+                  spellCheck={false}
+                  placeholder={id}
+                  aria-label='确认 ID'
+                  value={deleteInput}
+                  onChange={(e) => setDeleteInput(e.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      deleteInput.trim() === id &&
+                      !remove.isPending &&
+                      deletePlan.kind !== 'blocked' &&
+                      consumeSubmitEnter(event)
+                    ) {
+                      remove.mutate(forceDel && !!nodeGone)
+                    }
+                  }}
+                />
+              </div>
+            </>
+          ) : null}
         </ConfirmDialog>
         <ConfirmDialog
           open={confirmReset}
@@ -864,11 +906,11 @@ export function VmDetailBody({
             aria-label='确认 ID'
             value={resetInput}
             onChange={(e) => setResetInput(e.target.value)}
-            onKeyDown={(e) => {
+            onKeyDown={(event) => {
               if (
-                e.key === 'Enter' &&
                 resetInput.trim() === id &&
-                !resetVm.isPending
+                !resetVm.isPending &&
+                consumeSubmitEnter(event)
               ) {
                 resetVm.mutate(resetMode)
               }

@@ -186,6 +186,116 @@ test('fleet refresh goes on past an offline node and fails on its slot', async (
   )
 })
 
+const nodeUnreachable = [
+  502,
+  {
+    error: {
+      type: 'upstream_error',
+      code: 'node_control_plane_unreachable',
+      message: 'Hosted Node control-plane unreachable',
+    },
+  },
+]
+
+test('fleet refresh waits while the hosted Node control plane is still binding behind a live /health (#4513)', async () => {
+  let panelReads = 0
+  await withServer(
+    {
+      '/health': () => ({ status: 'ok' }),
+      '/api/panel/vms': () => {
+        panelReads += 1
+        if (panelReads <= 2) return nodeUnreachable
+        if (panelReads === 3) return [503, { error: { code: 'controller_standby' } }]
+        return { ok: true, data: [{ id: 'local-a', node_id: null }] }
+      },
+      '/api/panel/wrap-cli/sync': () => kernelSync([{ id: 'local-a', ok: true }]),
+      '/api/panel/vms/fleet-update': () => telemetry([{ id: 'local-a', ok: true }]),
+    },
+    async (base, requests) => {
+      const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
+      assert.equal(result.code, 0, result.stderr)
+      assert.deepEqual(
+        requests.map((request) => [request.method, request.url]),
+        [
+          ['GET', '/health'],
+          ['GET', '/api/panel/vms'],
+          ['GET', '/api/panel/vms'],
+          ['GET', '/api/panel/vms'],
+          ['GET', '/api/panel/vms'],
+          ['POST', '/api/panel/wrap-cli/sync'],
+          ['POST', '/api/panel/vms/fleet-update'],
+        ],
+      )
+      assert.equal(JSON.parse(result.stdout).ok_count, 1)
+    },
+  )
+})
+
+test('fleet refresh gives up after the bounded readiness wait when hosted Node never comes up', async () => {
+  await withServer(
+    {
+      '/health': () => ({ status: 'ok' }),
+      '/api/panel/vms': () => nodeUnreachable,
+      '/api/panel/wrap-cli/sync': () => kernelSync([]),
+      '/api/panel/vms/fleet-update': () => telemetry([]),
+    },
+    async (base, requests) => {
+      const startedAt = Date.now()
+      const result = await runFleet({
+        KIN_AUTO_SYNC_BASE: base,
+        VM2API_API_KEY: 'test-key',
+        KIN_FLEET_READY_WAIT_MS: '150',
+      })
+      assert.equal(result.code, 1)
+      assert.ok(Date.now() - startedAt < 10_000, 'readiness wait must stay bounded')
+      assert.match(
+        result.stderr,
+        /\/api\/panel\/vms: control plane not ready after 150 ms \(node_control_plane_unreachable\)/,
+      )
+      const reads = requests.filter((request) => request.url === '/api/panel/vms').length
+      assert.ok(reads > 1, `expected retries, got ${reads} read(s)`)
+      assert.ok(
+        !requests.some((request) => request.method === 'POST'),
+        'no slot refresh may start before the control plane is ready',
+      )
+    },
+  )
+})
+
+test('fleet refresh retries a refused connection within the readiness bound', async () => {
+  const closed = http.createServer()
+  await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve))
+  const { port } = closed.address()
+  await new Promise((resolve) => closed.close(resolve))
+  const result = await runFleet({
+    KIN_AUTO_SYNC_BASE: `http://127.0.0.1:${port}`,
+    VM2API_API_KEY: 'test-key',
+    KIN_FLEET_READY_WAIT_MS: '100',
+  })
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /\/api\/panel\/vms: control plane not ready after 100 ms \(.*ECONNREFUSED.*\)/)
+})
+
+test('fleet refresh does not retry a panel answer that is not a startup signal', async () => {
+  for (const answer of [
+    [401, { error: { code: 'unauthorized', message: 'invalid api key' } }],
+    [502, { error: { code: 'upstream_error', message: 'slot upstream failed' } }],
+  ]) {
+    await withServer(
+      {
+        '/health': () => ({ status: 'ok' }),
+        '/api/panel/vms': () => answer,
+      },
+      async (base, requests) => {
+        const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
+        assert.equal(result.code, 1)
+        assert.match(result.stderr, new RegExp(`/api/panel/vms: ${answer[1].error.message}`))
+        assert.equal(requests.filter((request) => request.url === '/api/panel/vms').length, 1)
+      },
+    )
+  }
+})
+
 test('fleet refresh with only local slots skips the node link wait', async () => {
   await withServer(
     {
@@ -224,6 +334,75 @@ test('fleet refresh treats telemetry_unsupported on non-CRAG slots as skipped ra
       const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
       assert.equal(result.code, 0, result.stderr)
       assert.match(result.stderr, /telemetry unsupported skipped: vm-codex-01/)
+    },
+  )
+})
+
+test('fleet refresh downgrades telemetry confirmation failures to a warning instead of failing the upgrade (#4404)', async () => {
+  await withServer(
+    {
+      '/health': () => ({ status: 'ok' }),
+      '/api/panel/vms': () => ({
+        ok: true,
+        data: [
+          { id: 'vm-01', node_id: null },
+          { id: 'gpt-01', node_id: null },
+          { id: 'vm-02', node_id: null },
+        ],
+      }),
+      '/api/panel/wrap-cli/sync': () =>
+        kernelSync([
+          { id: 'vm-01', ok: true, kernel_changed: true },
+          { id: 'vm-02', ok: true },
+        ]),
+      '/api/panel/vms/fleet-update': () =>
+        telemetry([
+          { id: 'vm-01', ok: false, code: 'telemetry_observation_unavailable', error: 'CRAG 未确认原生遥测启动策略 (expected only a boolean enabled field)' },
+          { id: 'gpt-01', ok: false, code: 'telemetry_unsupported', error: '此槽不支持 VM 原生遥测' },
+          { id: 'vm-02', ok: false, code: 'telemetry_not_ready', error: 'native telemetry did not acknowledge policy' },
+        ]),
+    },
+    async (base) => {
+      const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
+      // The image upgrade itself succeeded; the CRAG telemetry policy confirmation
+      // failing must not turn the panel upgrade into a reported failure.
+      assert.equal(result.code, 0, result.stderr)
+      assert.match(result.stderr, /telemetry unsupported skipped: gpt-01/)
+      assert.match(
+        result.stderr,
+        /telemetry policy not confirmed on vm-01, vm-02; inspect the per-slot report/,
+      )
+    },
+  )
+})
+
+test('fleet refresh still fails when a telemetry failure is a real slot breakage', async () => {
+  await withServer(
+    {
+      '/health': () => ({ status: 'ok' }),
+      '/api/panel/vms': () => ({
+        ok: true,
+        data: [
+          { id: 'vm-31', node_id: null },
+          { id: 'vm-32', node_id: null },
+        ],
+      }),
+      '/api/panel/wrap-cli/sync': () =>
+        kernelSync([
+          { id: 'vm-31', ok: true },
+          { id: 'vm-32', ok: true },
+        ]),
+      '/api/panel/vms/fleet-update': () =>
+        telemetry([
+          { id: 'vm-31', ok: false, code: 'telemetry_sync_failed', error: 'telemetry sync failed: container not found' },
+          { id: 'vm-32', ok: true },
+        ]),
+    },
+    async (base) => {
+      const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
+      // telemetry_sync_failed means the slot itself is broken; the run must fail.
+      assert.equal(result.code, 1)
+      assert.doesNotMatch(result.stderr, /telemetry policy not confirmed/)
     },
   )
 })

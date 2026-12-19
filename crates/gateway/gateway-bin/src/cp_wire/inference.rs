@@ -305,7 +305,13 @@ fn expected_slots(
             }
         }
     };
-    let n = vm2_slot::capacity::effective_slot_count(&js, &JsValue::object(), &opts, env);
+    // Read the real routing file (same fallback as `kernel_config.rs` writing
+    // `kernel.json`): with an empty routing object a custom `routing.slot_capacity`
+    // would be ignored here while still shaping the written `slots_per_worker`,
+    // so `kernel_slots_differ` would keep flagging a mismatch that a reload can
+    // never fix.
+    let routing = routing_file(root, env).unwrap_or_else(JsValue::object);
+    let n = vm2_slot::capacity::effective_slot_count(&js, &routing, &opts, env);
     vm2_slot::engine::KERNEL_NATIVE_SLOT_COUNT.min(1f64.max(n))
 }
 
@@ -459,10 +465,8 @@ pub async fn ensure_slot_inference_runtime(
                 "engine": "codex"
             });
         }
-        if vm2_hostports::host::node_id(vm).is_none() {
-            if let Some(res) = host.ensure_codex_kernel(vm, routing).await {
-                return res;
-            }
+        if let Some(res) = host.ensure_codex_kernel(vm, routing).await {
+            return res;
         }
         return json!({
             "ok": true,
@@ -584,4 +588,138 @@ pub async fn attach_inference_runtime(
         o.insert("rust_ok".into(), json!(rust_ok));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubCodexInferenceHost {
+        codex_calls: AtomicUsize,
+    }
+
+    impl InferenceHost for StubCodexInferenceHost {
+        fn check_license(&self, _vm: &Value, _dataplane: &str) -> Value {
+            json!({ "ok": true })
+        }
+        fn installed_crag_entry(&self, _vm: &Value) -> Value {
+            Value::Null
+        }
+        fn materialize(&self, _vm: &Value, _dataplane: &str) -> Value {
+            json!({ "ok": true })
+        }
+        fn container_has_kernel_mount<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, bool> {
+            Box::pin(async { true })
+        }
+        fn prepare_credentials<'a>(
+            &'a self,
+            _vm: &'a Value,
+            _tier: Option<Value>,
+            _source: Option<String>,
+        ) -> BoxFut<'a, ()> {
+            Box::pin(async {})
+        }
+        fn health<'a>(&'a self, _vm: &'a Value, _timeout_ms: u64) -> BoxFut<'a, Value> {
+            Box::pin(async { json!({ "ok": false }) })
+        }
+        fn hop_inflight(&self, _vm: &Value) -> f64 {
+            0.0
+        }
+        fn overlap(&self) -> bool {
+            false
+        }
+        fn request_idle_reload(&self, _vm: &Value) {}
+        fn reconcile<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
+            Box::pin(async { json!({ "ok": true }) })
+        }
+        fn launch<'a>(
+            &'a self,
+            _vm: &'a Value,
+            _o: LaunchOpts,
+            _facts: Value,
+        ) -> BoxFut<'a, Value> {
+            Box::pin(async { json!({ "ok": true }) })
+        }
+        fn ensure_codex_kernel<'a>(
+            &'a self,
+            vm: &'a Value,
+            _routing: &'a Value,
+        ) -> BoxFut<'a, Option<Value>> {
+            self.codex_calls.fetch_add(1, Ordering::SeqCst);
+            let node = vm.get("node_id").cloned().unwrap_or(Value::Null);
+            Box::pin(async move {
+                Some(json!({
+                    "ok": true,
+                    "engine": "codex",
+                    "running": true,
+                    "node_id": node,
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_inference_runtime_runs_codex_kernel_on_remote_node_slot() {
+        let host = StubCodexInferenceHost {
+            codex_calls: AtomicUsize::new(0),
+        };
+        let mut vm = json!({
+            "id": "vm-cx-remote-1",
+            "platform": "openai",
+            "codex_kernel": true,
+            "node_id": "node-1",
+            "runtime": { "type": "docker" },
+        });
+        let res = attach_inference_runtime(
+            &host,
+            Path::new("/tmp"),
+            &SlotEnv::empty(),
+            &mut vm,
+            &json!({}),
+            json!({ "ok": true, "action": "started" }),
+            &AttachOpts::default(),
+        )
+        .await;
+        assert_eq!(host.codex_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(res["rust_ok"], json!(true));
+        assert_eq!(res["rust"]["engine"], json!("codex"));
+        assert_ne!(res["rust"]["reason"], json!("engine_not_rust"));
+    }
+
+    #[test]
+    fn expected_slots_reads_the_real_routing_file_for_slot_capacity() {
+        // A custom `routing.slot_capacity.plan` must shape `expected_slots` the same way
+        // it shapes the `slots_per_worker` written into `kernel.json` (kernel_config reads
+        // the real routing file). With the old empty-routing object the two numbers could
+        // diverge and `kernel_slots_differ` would flag a mismatch a reload cannot fix.
+        let dir = std::env::temp_dir().join(format!("kin-expected-slots-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("config")).ok();
+        std::fs::write(
+            dir.join("config/routing.json"),
+            r#"{"slot_capacity": {"plans": {"default": 8}}}"#,
+        )
+        .ok();
+        let env = SlotEnv::empty();
+        let host = StubCodexInferenceHost {
+            codex_calls: AtomicUsize::new(0),
+        };
+        // 4g / 896 pids keep `fits` (12) above the plan so the plan is the binding term.
+        let vm = json!({
+            "id": "vm-slots-1",
+            "platform": "anthropic",
+            "machine": { "memory": "4g", "pids_limit": 896 }
+        });
+        let expected = expected_slots(
+            &host,
+            &dir,
+            &env,
+            &vm,
+            Path::new("/nonexistent-home"),
+            &JsValue::object(),
+            &json!({ "ok": true }),
+        );
+        assert_eq!(expected, 8.0, "plan from the routing file must be honored");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

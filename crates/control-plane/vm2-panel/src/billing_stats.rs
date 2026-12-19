@@ -53,6 +53,10 @@ const SLOW_COMPUTE_MS: u128 = 1_000;
 const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const VALID_ISO_TS_SQL: &str = "(created_at IS NOT NULL AND LENGTH(created_at) >= 19 AND created_at >= '0000-01-01T00:00:00' AND created_at < '9999-12-31T23:59:59Z' AND SUBSTR(created_at, 5, 1) = '-' AND SUBSTR(created_at, 8, 1) = '-' AND SUBSTR(created_at, 11, 1) = 'T')";
+/// [`VALID_ISO_TS_SQL`] adapted to the minute-bucket CTE of [`health_query`]: the bucket is
+/// `SUBSTR(created_at, 1, 16)`, so the guards run on the bucket text (same acceptance set for
+/// any row that also passes the window bounds — the checks are all prefix/length based).
+const VALID_ISO_TS_BUCKET: &str = "(LENGTH(bucket) = 16 AND bucket >= '0000-01-01T00:00' AND bucket < '9999-12-31T23:59' AND SUBSTR(bucket, 5, 1) = '-' AND SUBSTR(bucket, 8, 1) = '-' AND SUBSTR(bucket, 11, 1) = 'T')";
 const FABLE_PRED_SQL: &str =
     "LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%'";
 const LIFETIME_ACCOUNT_SQL: &str = "COALESCE(NULLIF(usage_account_id, ''),
@@ -639,16 +643,16 @@ fn renumber_tail(expr: &str, old: usize, new_ph: &str) -> String {
     }
 }
 
-/// `_billingRollupFromAccountAggQuery(...)`; `None` when the rollup cannot serve.
+/// `_billingRollupFromAccountAggQuery(...)`; preserves all pre-prune sealed
+/// `usage_dashboard_hourly_accounts` buckets in `accounts[]` / `total` while counting only
+/// surviving unpruned rows toward `lifetime_accounts` (preventing double-counting with
+/// `account_lifetime_usage_archive`).
 pub fn agg_rollup_query(
     b: &Bounds<'_>,
     sealed_hour_ms: i64,
     pruned_through_ms: Option<i64>,
 ) -> Option<Query> {
     let unpruned_hour = pruned_through_ms.map(ceil_hour);
-    if unpruned_hour.is_some_and(|u| u >= sealed_hour_ms) {
-        return None;
-    }
     let aligned = b.aligned();
     let mut p = Params::default();
     let win = if aligned {
@@ -688,12 +692,11 @@ pub fn agg_rollup_query(
     let split_isos: Vec<String> = split.iter().map(|h| iso(*h)).collect();
     let sealed_iso = iso(sealed_hour_ms);
     let unpruned_iso = unpruned_hour.map(iso);
+    let head_upper_iso = unpruned_hour.map(|u| iso(u.min(sealed_hour_ms)));
     let sealed_ts = format!("{}::timestamptz", p.add(sealed_iso.clone()));
     let sealed_text = format!("{}::text", p.add(sealed_iso));
-    let unpruned_ts = unpruned_iso
-        .clone()
-        .map(|u| format!("{}::timestamptz", p.add(u)));
-    let unpruned_text = unpruned_iso.map(|u| format!("{}::text", p.add(u)));
+    let unpruned_ts = unpruned_iso.map(|u| format!("{}::timestamptz", p.add(u)));
+    let head_upper_text = head_upper_iso.map(|u| format!("{}::text", p.add(u)));
     let today_text = format!("CAST({} AS TEXT)", p.add(b.today_start));
     let need_split = aligned || !split_isos.is_empty();
     let mut ctes = win.ctes.clone();
@@ -732,9 +735,6 @@ pub fn agg_rollup_query(
         ));
     }
     let mut rollup_conds = vec![format!("r.bucket_start < {sealed_ts}")];
-    if let Some(u) = &unpruned_ts {
-        rollup_conds.push(format!("r.bucket_start >= {u}"));
-    }
     if need_split {
         rollup_conds.push(
             "NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)"
@@ -746,7 +746,7 @@ pub fn agg_rollup_query(
     } else {
         String::new()
     };
-    let raw_select = |where_sql: &str| -> String {
+    let raw_select = |where_sql: &str, in_all: bool, in_lifetime: bool| -> String {
         format!(
             "
         SELECT
@@ -755,6 +755,8 @@ pub fn agg_rollup_query(
           {LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
           u.created_at,
           CASE WHEN {VALID_ISO_TS_SQL} THEN 1 ELSE 0 END AS valid_ts,
+          {in_all_sql} AS in_all,
+          {in_life_sql} AS in_lifetime,
           1::bigint AS req_count,
           CASE WHEN {ok} THEN 1::bigint ELSE 0::bigint END AS is_success,
           CASE WHEN {err} THEN 1::bigint ELSE 0::bigint END AS is_error,
@@ -773,10 +775,16 @@ pub fn agg_rollup_query(
         FROM usage_logs u
         WHERE {where_sql}",
             vm = canonical_vm_id_sql("u.vm_id", "u.via"),
+            in_all_sql = if in_all { "TRUE" } else { "FALSE" },
+            in_life_sql = if in_lifetime { "TRUE" } else { "FALSE" },
             ok = sla_success_pred(),
             err = sla_error_pred(),
             unp = unpriced_pred(),
         )
+    };
+    let rollup_in_lifetime = match &unpruned_ts {
+        Some(u) => format!("(r.bucket_start >= {u})"),
+        None => "TRUE".to_owned(),
     };
     let mut branches = vec![format!(
         "
@@ -786,6 +794,8 @@ pub fn agg_rollup_query(
           NULLIF(r.lifetime_account_id, '') AS lifetime_account_id,
           to_char(r.bucket_start AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at,
           1 AS valid_ts,
+          TRUE AS in_all,
+          {rollup_in_lifetime} AS in_lifetime,
           r.total_requests::bigint AS req_count,
           r.sla_success::bigint AS is_success,
           r.sla_errors::bigint AS is_error,
@@ -813,12 +823,20 @@ pub fn agg_rollup_query(
         FROM split_hours sh
         CROSS JOIN LATERAL ({}
         ) s",
-            raw_select("u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso")
+            raw_select(
+                "u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso",
+                true,
+                true,
+            )
         ));
     }
-    branches.push(raw_select(&format!("u.created_at >= {sealed_text}")));
-    if let Some(u) = &unpruned_text {
-        branches.push(raw_select(&format!("u.created_at < {u}")));
+    branches.push(raw_select(
+        &format!("u.created_at >= {sealed_text}"),
+        true,
+        true,
+    ));
+    if let Some(u) = &head_upper_text {
+        branches.push(raw_select(&format!("u.created_at < {u}"), false, true));
     }
     let fable = if want_fable {
         fable_cols(true)
@@ -842,7 +860,7 @@ pub fn agg_rollup_query(
     let (scoped_ids, win_join) = scoped_head(fold.as_ref(), &win_join);
     let in_wf = if want_fable {
         format!(
-            ",\n          (base.valid_ts = 1 AND base.is_fable = 1 AND ({wf}) IS NOT NULL AND base.created_at >= ({wf})) AS in_wf",
+            ",\n          (base.in_all AND base.valid_ts = 1 AND base.is_fable = 1 AND ({wf}) IS NOT NULL AND base.created_at >= ({wf})) AS in_wf",
             wf = win.wf_expr.clone().unwrap_or_default()
         )
     } else {
@@ -855,6 +873,8 @@ pub fn agg_rollup_query(
       scoped AS MATERIALIZED (
         SELECT
           {scoped_ids}
+          base.in_all,
+          base.in_lifetime,
           base.req_count,
           base.is_success,
           base.is_error,
@@ -869,29 +889,32 @@ pub fn agg_rollup_query(
           base.cache_read_cost,
           base.cache_creation_cost,
           base.total_cost,
-          (base.valid_ts = 1 AND base.created_at >= {today_text}) AS in_today,
-          (base.valid_ts = 1 AND base.created_at >= ({w5})) AS in_w5,
-          (base.valid_ts = 1 AND base.created_at >= ({w7})) AS in_w7{in_wf}
+          (base.in_all AND base.valid_ts = 1 AND base.created_at >= {today_text}) AS in_today,
+          (base.in_all AND base.valid_ts = 1 AND base.created_at >= ({w5})) AS in_w5,
+          (base.in_all AND base.valid_ts = 1 AND base.created_at >= ({w7})) AS in_w7{in_wf}
         FROM base{win_join}
       )
       SELECT
         account_id,
         vm_id,
         lifetime_account_id,
-        COALESCE(SUM(req_count), 0) AS all_requests,
-        COALESCE(SUM(is_success), 0) AS all_success,
-        COALESCE(SUM(is_error), 0) AS all_errors,
-        COALESCE(SUM(input_tokens), 0) AS all_input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS all_output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS all_cache_read_tokens,
-        COALESCE(SUM(cache_creation_tokens), 0) AS all_cache_creation_tokens,
-        COALESCE(SUM(prompt_tokens), 0) AS all_prompt_tokens,
-        COALESCE(SUM(input_cost), 0) AS all_input_cost,
-        COALESCE(SUM(output_cost), 0) AS all_output_cost,
-        COALESCE(SUM(cache_read_cost), 0) AS all_cache_read_cost,
-        COALESCE(SUM(cache_creation_cost), 0) AS all_cache_creation_cost,
-        COALESCE(SUM(total_cost), 0) AS all_total_cost,
-        COALESCE(SUM(is_unpriced), 0) AS all_unpriced,
+        COALESCE(SUM(req_count) FILTER (WHERE in_all), 0) AS all_requests,
+        COALESCE(SUM(is_success) FILTER (WHERE in_all), 0) AS all_success,
+        COALESCE(SUM(is_error) FILTER (WHERE in_all), 0) AS all_errors,
+        COALESCE(SUM(input_tokens) FILTER (WHERE in_all), 0) AS all_input_tokens,
+        COALESCE(SUM(output_tokens) FILTER (WHERE in_all), 0) AS all_output_tokens,
+        COALESCE(SUM(cache_read_tokens) FILTER (WHERE in_all), 0) AS all_cache_read_tokens,
+        COALESCE(SUM(cache_creation_tokens) FILTER (WHERE in_all), 0) AS all_cache_creation_tokens,
+        COALESCE(SUM(prompt_tokens) FILTER (WHERE in_all), 0) AS all_prompt_tokens,
+        COALESCE(SUM(input_cost) FILTER (WHERE in_all), 0) AS all_input_cost,
+        COALESCE(SUM(output_cost) FILTER (WHERE in_all), 0) AS all_output_cost,
+        COALESCE(SUM(cache_read_cost) FILTER (WHERE in_all), 0) AS all_cache_read_cost,
+        COALESCE(SUM(cache_creation_cost) FILTER (WHERE in_all), 0) AS all_cache_creation_cost,
+        COALESCE(SUM(total_cost) FILTER (WHERE in_all), 0) AS all_total_cost,
+        COALESCE(SUM(is_unpriced) FILTER (WHERE in_all), 0) AS all_unpriced,
+        COALESCE(SUM(req_count) FILTER (WHERE in_lifetime), 0) AS lifetime_requests,
+        COALESCE(SUM(total_cost) FILTER (WHERE in_lifetime), 0) AS lifetime_total_cost,
+        COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) FILTER (WHERE in_lifetime), 0) AS lifetime_total_tokens,
         {cols_today},
         {cols_w5},
         {cols_w7}{fable}
@@ -945,6 +968,21 @@ fn pg_text_array(items: &[String]) -> String {
 }
 
 /// `_healthBucketsGroupedQuery({ now, slots, slotMin, vmId: null })` (PostgreSQL branch).
+///
+/// BILLPERF: two-stage aggregation. The original statement kept
+/// `EXTRACT(EPOCH FROM created_at::timestamptz)` in the GROUP BY key, so PostgreSQL parsed
+/// the text timestamp for **every** row in the window (~134k rows on a 41-slot production
+/// panel, ~0.5 s of pure per-row expression evaluation — the dominant cost of the whole
+/// `billingStats` compute). Grouping the raw rows by the timestamp *text prefix* first
+/// (`SUBSTR(created_at, 1, 16)`, one group per minute) shrinks the set that needs the epoch
+/// extraction to the ~1k minute buckets; the outer stage folds those into the configured
+/// slots. `SUBSTR(created_at, 1, 16)` preserves the ordering semantics of the original
+/// expression: rows whose text prefix differs always fall into different buckets of the
+/// original slot grid too (a slot boundary at `start + k * slot_ms` with `slot_ms >= 60_000`
+/// never splits inside one minute bucket), so the result set is identical.
+/// The bucket text drops the `Z` suffix, so it is re-anchored as `bucket || ':00Z'` before the
+/// cast; a bare `bucket::timestamptz` would be read in the PG session `TimeZone` (compose `TZ`)
+/// and shift every slot by the zone offset.
 pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
     let slot_ms = slot_min * 60_000;
     let start = now - slots * slot_ms;
@@ -958,15 +996,28 @@ pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
     let err = sla_error_pred();
     let sql = format!(
         "
+      WITH minute_buckets AS (
+        SELECT
+          SUBSTR(created_at, 1, 16) AS bucket,
+          final_account_id,
+          account_id,
+          vm_id,
+          via,
+          SUM(CASE WHEN {ok} THEN 1 ELSE 0 END) AS success,
+          SUM(CASE WHEN {err} THEN 1 ELSE 0 END) AS errors
+        FROM usage_logs
+        WHERE created_at >= {d} AND created_at <= {e}
+          AND (({ok}) OR ({err}))
+        GROUP BY 1, 2, 3, 4, 5
+      )
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
         {vm} AS vm_id,
-        LEAST(CAST({a} AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST({b} AS DOUBLE PRECISION)) / CAST({c} AS DOUBLE PRECISION))::int)) AS slot_idx,
-        SUM(CASE WHEN {ok} THEN 1 ELSE 0 END) AS success,
-        SUM(CASE WHEN {err} THEN 1 ELSE 0 END) AS errors
-      FROM usage_logs
-      WHERE created_at >= {d} AND created_at <= {e} AND {VALID_ISO_TS_SQL}
-        AND (({ok}) OR ({err}))
+        LEAST(CAST({a} AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM (bucket || ':00Z')::timestamptz) * 1000.0) - CAST({b} AS DOUBLE PRECISION)) / CAST({c} AS DOUBLE PRECISION))::int)) AS slot_idx,
+        SUM(success) AS success,
+        SUM(errors) AS errors
+      FROM minute_buckets
+      WHERE {VALID_ISO_TS_BUCKET}
       GROUP BY 1, 2, 3
     ",
         vm = canonical_vm_id_sql("vm_id", "via"),
@@ -1219,8 +1270,11 @@ pub fn shanghai_day_start_iso(now: i64) -> String {
 
 // --------------------------------------------------------------------------- unpack / assemble
 
+/// One unpacked rollup row: raw row, optional (5h, 7d, fable) utilisation, assembled object.
+type UnpackedRow = (Value, Option<(f64, f64, f64)>, Obj);
+
 struct Unpacked {
-    all_rows: Vec<(Value, Obj)>,
+    all_rows: Vec<UnpackedRow>,
     today: Vec<Obj>,
     five: indexmap::IndexMap<String, Obj>,
     seven: indexmap::IndexMap<String, Obj>,
@@ -1260,7 +1314,17 @@ fn unpack(rows: &[Value], aligned: bool, want_fable: bool) -> Unpacked {
             .unwrap_or(Value::Null);
         let mut row = all;
         row.shift_remove("lifetime_account_id");
-        all_rows.push((lifetime, row));
+        let lifetime_split = r
+            .get("lifetime_requests")
+            .filter(|v| !v.is_null())
+            .map(|_| {
+                (
+                    num_or0(r.get("lifetime_requests")),
+                    num_or0_after(r.get("lifetime_total_cost")),
+                    num_or0_after(r.get("lifetime_total_tokens")),
+                )
+            });
+        all_rows.push((lifetime, lifetime_split, row));
 
         let t = read_rollup_bucket(r, "today", false, false);
         if num_or0(t.get("requests")) > 0.0 {
@@ -1416,8 +1480,12 @@ fn assemble(a: Assemble<'_>, u: Unpacked, health: HashMap<String, Vec<[f64; 2]>>
             );
         }
     }
-    for (lid, row) in u.all_rows {
-        if truthy(&lid) {
+    for (lid, lifetime_split, row) in u.all_rows {
+        let include_life = match lifetime_split {
+            Some((reqs, _, _)) => reqs > 0.0,
+            None => true,
+        };
+        if truthy(&lid) && include_life {
             let id = to_js_string(&lid);
             let prev = lifetime.get(&id);
             let pc = prev
@@ -1426,14 +1494,21 @@ fn assemble(a: Assemble<'_>, u: Unpacked, health: HashMap<String, Vec<[f64; 2]>>
             let pt = prev
                 .map(|p| num_or_0_js(p.get("total_tokens")))
                 .unwrap_or(0.0);
+            let (add_cost, add_tokens) = match lifetime_split {
+                Some((_, lc, lt)) => (lc, lt),
+                None => (num_or0_after(row.get("total_cost")), total_tokens(&row)),
+            };
             let mut m = Obj::new();
             m.insert("account_id".into(), lid.clone());
-            m.insert(
-                "total_cost".into(),
-                jn(pc + num_or0_after(row.get("total_cost"))),
-            );
-            m.insert("total_tokens".into(), jn(pt + total_tokens(&row)));
+            m.insert("total_cost".into(), jn(pc + add_cost));
+            m.insert("total_tokens".into(), jn(pt + add_tokens));
             lifetime.insert(id, m);
+        }
+        if lifetime_split.is_some()
+            && num_or0(row.get("requests")) <= 0.0
+            && num_or0_after(row.get("total_cost")) == 0.0
+        {
+            continue;
         }
         let key = key_of(
             row.get("account_id").unwrap_or(&Value::Null),
@@ -1682,6 +1757,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn health_query_minute_bucket_is_anchored_to_utc() {
+        // `SUBSTR(created_at, 1, 16)` drops the `Z`; casting it bare would read it in the PG
+        // session TimeZone (compose `TZ`) and shift every health slot by the zone offset.
+        let (q, _, _) = health_query(1_797_487_200_000, 48, 30);
+        assert!(
+            q.sql.contains("(bucket || ':00Z')::timestamptz"),
+            "{}",
+            q.sql
+        );
+        assert!(!q.sql.contains("bucket::timestamptz"), "{}", q.sql);
+    }
+
+    #[test]
     fn lifetime_accounts_merge_archive_and_all_retained_token_buckets_by_recorded_identity() {
         let keys = [
             "claude-account",
@@ -1721,6 +1809,84 @@ mod tests {
             json!(keys.map(|key| json!({
                 "account_id": key, "total_cost": 6.5, "total_tokens": 100,
             })))
+        );
+    }
+
+    #[test]
+    fn agg_rollup_query_keeps_pre_prune_hourly_accounts_and_avoids_archive_double_count() {
+        let now = parse_iso("2026-12-17T15:00:00.000Z").unwrap();
+        let sealed = parse_iso("2026-12-17T14:00:00.000Z").unwrap();
+        let pruned = parse_iso("2026-12-09T06:53:09.416Z").unwrap();
+        let b = Bounds {
+            windows: &[],
+            today_start: "2026-12-16T16:00:00.000Z",
+            five_h_start: "2026-12-17T10:00:00.000Z",
+            seven_d_start: "2026-12-10T15:00:00.000Z",
+            now,
+            slot_accounts: &[],
+        };
+        let q = agg_rollup_query(&b, sealed, Some(pruned)).expect("rollup query must stay active");
+        // Must NOT drop pre-prune hourly_accounts buckets with `r.bucket_start >= ...` in WHERE.
+        let rollup_where = q
+            .sql
+            .split("FROM usage_dashboard_hourly_accounts r")
+            .nth(1)
+            .and_then(|s| s.split("UNION ALL").next())
+            .unwrap_or("");
+        assert!(
+            !rollup_where.contains("r.bucket_start >="),
+            "WHERE must not drop pre-prune hourly_accounts:\n{rollup_where}"
+        );
+        assert!(
+            q.sql.contains("AS in_lifetime"),
+            "must split in_lifetime from in_all:\n{}",
+            q.sql
+        );
+        assert!(
+            q.sql.contains("FALSE AS in_all") && q.sql.contains("TRUE AS in_lifetime"),
+            "surviving mid-hour head scan must feed lifetime only:\n{}",
+            q.sql
+        );
+        // Even when pruned_through is in/after sealed hour, rollup still serves pre-prune history.
+        assert!(agg_rollup_query(&b, sealed, Some(sealed + 60_000)).is_some());
+
+        // Assemble must preserve pre-prune account totals without double-counting archive in lifetime_accounts.
+        let rows = vec![json!({
+            "account_id": "acct-1",
+            "vm_id": "vm-1",
+            "lifetime_account_id": "life-1",
+            "all_requests": 10,
+            "all_total_cost": 187.5,
+            "all_input_tokens": 1000,
+            "all_output_tokens": 200,
+            "all_cache_read_tokens": 0,
+            "all_cache_creation_tokens": 0,
+            "lifetime_requests": 2,
+            "lifetime_total_cost": 17.5,
+            "lifetime_total_tokens": 200,
+        })];
+        let result = assemble(
+            Assemble {
+                windows: &[],
+                now,
+                today_start: b.today_start,
+                five_h_start: b.five_h_start,
+                seven_d_start: b.seven_d_start,
+                lifetime_rows: vec![json!({
+                    "account_id": "life-1",
+                    "total_cost": 170.0,
+                    "total_tokens": 1000,
+                })],
+                coverage: None,
+            },
+            unpack(&rows, false, false),
+            HashMap::new(),
+        );
+        assert_eq!(result["total"]["total_cost"], json!(187.5));
+        assert_eq!(result["accounts"][0]["total_cost"], json!(187.5));
+        assert_eq!(
+            result["lifetime_accounts"],
+            json!([{"account_id": "life-1", "total_cost": 187.5, "total_tokens": 1200}])
         );
     }
 }

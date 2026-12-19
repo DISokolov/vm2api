@@ -213,7 +213,27 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       server.compatibility.cache_breakpoints
     )
     expect(compat.count_tokens).toBe(true)
-    expect(compat.count_tokens_mode).toBe('calibrated')
+    expect(compat.count_tokens_mode).toBe('local')
+
+    for (const legacyMode of ['calibrated', 'passthrough']) {
+      const legacyServer = {
+        ...server,
+        compatibility: {
+          ...server.compatibility,
+          count_tokens_mode: legacyMode,
+        },
+      }
+      const legacyDraft = {
+        ...legacyServer,
+        compatibility: {
+          ...legacyServer.compatibility,
+          count_tokens: true,
+        },
+      }
+      const legacyCompat = buildRoutingSavePayload(legacyDraft, legacyServer)
+        .body.compatibility as Record<string, unknown>
+      expect(legacyCompat.count_tokens_mode).toBe('local')
+    }
     expect(compat.preserve_pruned_tool_results).toBe(false)
     expect(compat.tool_result_prune_cache_mib).toBe(32)
   })
@@ -954,6 +974,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         rpm: false,
         sessions: false,
       },
+      gemini: {
+        strategy: false,
+      },
     })
 
     // Editing only codex.quota.max_sessions must ONLY flip openai.sessions
@@ -978,6 +1001,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         concurrency: false,
         rpm: false,
         sessions: true,
+      },
+      gemini: {
+        strategy: false,
       },
     })
 
@@ -1015,6 +1041,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         concurrency: false,
         rpm: false,
         sessions: false,
+      },
+      gemini: {
+        strategy: false,
       },
     })
 
@@ -1435,6 +1464,63 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
       ).strategy
     ).toBe('balanced')
 
+    // Clearing Gemini strategy back to inherit emits explicit null, flips gemini.strategy pending, and marks Gemini tab dirty
+    const geminiOverrideServer = {
+      ...server,
+      gemini: { pool: { strategy: 'cache_first', accounts_per_daemon: 50 } },
+    }
+    const geminiResetDraft = {
+      ...geminiOverrideServer,
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+    expect(
+      computePendingCards(geminiResetDraft, geminiOverrideServer).gemini
+        .strategy
+    ).toBe(true)
+    expect(
+      dirtySettingsTabLabels(geminiResetDraft, geminiOverrideServer)
+    ).toContain('Gemini')
+    const { body: geminiResetBody } = buildRoutingSavePayload(
+      geminiResetDraft,
+      geminiOverrideServer
+    )
+    expect(
+      (
+        (geminiResetBody.gemini as Record<string, unknown>).pool as Record<
+          string,
+          unknown
+        >
+      ).strategy
+    ).toBeNull()
+
+    // Inheriting on both draft (null / '' / 'inherit') and server (null / omitted) keeps gemini.strategy clean
+    const geminiBothInherit = computePendingCards(
+      { ...server, gemini: { pool: { strategy: 'inherit' } } },
+      { ...server, gemini: { pool: { strategy: null } } }
+    )
+    expect(geminiBothInherit.gemini.strategy).toBe(false)
+
+    // Setting explicit override from null server marks gemini.strategy dirty and preserves value
+    const geminiSetDraft = {
+      ...server,
+      gemini: { pool: { strategy: 'fill', accounts_per_daemon: 50 } },
+    }
+    const geminiNullServer = {
+      ...server,
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+    expect(
+      computePendingCards(geminiSetDraft, geminiNullServer).gemini.strategy
+    ).toBe(true)
+    expect(
+      (
+        (
+          buildRoutingSavePayload(geminiSetDraft, geminiNullServer).body
+            .gemini as Record<string, unknown>
+        ).pool as Record<string, unknown>
+      ).strategy
+    ).toBe('fill')
+
     const openaiHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <OpenaiPane
@@ -1583,5 +1669,31 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     expect(html).toContain('不可用 2')
     expect(html).toContain('可用 3')
     expect(html).toContain('可用 2（含受限 1）')
+  })
+
+  it('wires all four LogsPane SettingRow labels to their SelectTrigger and BoundedLogIntInput controls', () => {
+    const html = renderToStaticMarkup(
+      <LogsPane
+        value={{
+          mode: 'normal',
+          retain_days: 7,
+          debug_retain_days: 3,
+          max_mb: 2048,
+        }}
+        onChange={() => undefined}
+      />
+    )
+    const labels = [
+      ...html.matchAll(/<label[^>]*for="([^"]+)"[^>]*>([^<]+)<\/label>/g),
+    ]
+    expect(labels.map((m) => m[2])).toEqual([
+      '记录模式',
+      '保留天数',
+      'Debug 保留天数',
+      'Debug 载荷上限 (MiB)',
+    ])
+    for (const [, targetId] of labels) {
+      expect(html).toContain(`id="${targetId}"`)
+    }
   })
 })

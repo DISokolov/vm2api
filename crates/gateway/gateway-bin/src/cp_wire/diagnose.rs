@@ -9,6 +9,7 @@
 use crate::cp_wire::host::HostPlane;
 use crate::cp_wire::slots::SlotPlane;
 use serde_json::{Map, Value, json};
+use std::path::Path;
 use std::sync::LazyLock;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
@@ -39,6 +40,8 @@ pub struct Facts {
     pub node: Option<NodeFacts>,
     /// Admin caller (raw, secret-masked text allowed).
     pub internal: bool,
+    /// Host-first Codex slot (`usesHostCodexRuntime`): no Docker/KVM container required.
+    pub host_codex: bool,
 }
 
 /// The cluster half of a node slot's diagnosis.
@@ -168,9 +171,13 @@ pub fn record_check(vm: &Value) -> Value {
     }
 }
 
-/// `vmHasSchedulableCredential(vm, projectRoot)` (vm-registry.mjs:764) for a Claude slot:
-/// credential presence in `vm.claude`, then an unexpired access token or no recorded refresh failure.
-pub fn vm_has_schedulable_credential(vm: &Value, now: f64) -> bool {
+/// `vmHasSchedulableCredential(vm, projectRoot)` (vm-registry.mjs:758-770):
+/// Codex slots check `codex-credentials.json` (`accounts[0]`) and `vm.codex`; Claude slots check
+/// `vm.claude`, then an unexpired access token or no recorded refresh failure.
+pub fn vm_has_schedulable_credential(project_root: &Path, vm: &Value, now: f64) -> bool {
+    if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+        return crate::cp_routes::vm_codex::has_codex_credential(project_root, vm);
+    }
     if !vm2_oauth::monitor::has_credential_presence(vm.get("claude")) {
         return false;
     }
@@ -179,6 +186,26 @@ pub fn vm_has_schedulable_credential(vm: &Value, now: f64) -> bool {
         return true;
     }
     !vm2_panel::handlers::slots::availability::credential_refresh_failed_for_vm(vm, now)
+}
+
+/// `isCredentialRefreshFailed({ vm, now })` scoped to the slot's real platform so a Codex slot's
+/// `vm.claude` stub (`refresh_error: "credential_required"`) is never misread.
+pub fn vm_credential_refresh_failed(vm: &Value, now: f64) -> bool {
+    if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+        if vm.pointer("/codex/refresh_error").and_then(Value::as_str) == Some("oauth_revoked") {
+            return true;
+        }
+        let mut codex_view = vm.as_object().cloned().unwrap_or_default();
+        codex_view.remove("claude");
+        if let Some(cx @ Value::Object(_)) = vm.get("codex") {
+            codex_view.insert("claude".into(), cx.clone());
+        }
+        return vm2_panel::handlers::slots::availability::credential_refresh_failed_for_vm(
+            &Value::Object(codex_view),
+            now,
+        );
+    }
+    vm2_panel::handlers::slots::availability::credential_refresh_failed_for_vm(vm, now)
 }
 
 /// `credentialCheck(vm, projectRoot)`.
@@ -256,6 +283,14 @@ pub fn egress_check(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
     }
     let local = vm2_slot::naming::is_local_egress_proxy(js.as_ref());
     let pid = s(proxy.and_then(|p| p.get("id")));
+    if f.host_codex {
+        let msg = if local {
+            "宿主机 Codex 内核走本机直连出口".into()
+        } else {
+            format!("宿主机 Codex 内核直接走代理（{pid}）")
+        };
+        return check("egress", LABEL, "ok", None, msg, None);
+    }
     if let Some(node) = &f.node {
         if node.ssh_unavailable {
             return check(
@@ -495,9 +530,100 @@ pub fn rust_kernel_busy(h: &Value) -> bool {
     pid.is_finite() && pid > 0.0
 }
 
-/// `kernelCheck(vm, projectRoot, engine, hasCredential, probes, internal)` (Claude slots).
+/// `kernelCheck(vm, projectRoot, engine, hasCredential, probes, internal)`.
 pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal: bool) -> Value {
     const LABEL: &str = "推理内核";
+    if engine == "codex" {
+        if health.get("ok") == Some(&Value::Bool(true)) {
+            let mode = health
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("shared");
+            let mut detail = Map::new();
+            detail.insert("mode".into(), json!(mode));
+            if let Some(st) = health.get("status") {
+                detail.insert("status".into(), st.clone());
+            }
+            // #4550: the shared daemon does not know the account, but a live per-slot kernel
+            // serves the slot. Not a failure; show the real mode and the missing registration.
+            if let Some(missing) = health.get("shared_account").and_then(Value::as_str) {
+                let configured = health
+                    .get("configured_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("shared");
+                detail.insert("configured_mode".into(), json!(configured));
+                detail.insert("shared_account".into(), json!(missing));
+                return check(
+                    "kernel",
+                    LABEL,
+                    "warn",
+                    Some("codex_kernel_per_slot_fallback"),
+                    "Codex 独立内核在线（共享内核中未注册该槽位账号，当前由独立内核服务）".into(),
+                    Some(detail),
+                );
+            }
+            return check(
+                "kernel",
+                LABEL,
+                "ok",
+                None,
+                format!("Codex 宿主机内核在线（{mode}）"),
+                Some(detail),
+            );
+        }
+        if !has_credential {
+            return check(
+                "kernel",
+                LABEL,
+                "skip",
+                None,
+                "未导入凭证，Codex 内核按设计暂未激活账号".into(),
+                None,
+            );
+        }
+        if health.get("idle") == Some(&Value::Bool(true)) {
+            let mode = health
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("shared");
+            let mut detail = Map::new();
+            detail.insert("mode".into(), json!(mode));
+            if let Some(missing) = health.get("shared_account").and_then(Value::as_str) {
+                detail.insert("shared_account".into(), json!(missing));
+            }
+            let msg = if mode == "shared" {
+                "Codex 槽位尚未注册到共享内核，下一次请求会自动拉起"
+            } else {
+                "Codex 内核当前未运行，下一次请求会自动拉起"
+            };
+            return check(
+                "kernel",
+                LABEL,
+                "warn",
+                Some("codex_kernel_idle"),
+                msg.into(),
+                Some(detail),
+            );
+        }
+        let reason = health
+            .get("error")
+            .or_else(|| health.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("codex_kernel_unhealthy");
+        let msg = if internal {
+            format!("Codex 内核异常：{}", redact_secrets(reason))
+        } else {
+            "Codex 内核未响应或账号未就绪".into()
+        };
+        return check(
+            "kernel",
+            LABEL,
+            "error",
+            Some("codex_kernel_unhealthy"),
+            msg,
+            None,
+        );
+    }
     if engine != "rust" {
         return check(
             "kernel",
@@ -712,25 +838,49 @@ pub fn schedule_check(vm: &Value) -> Value {
 
 /// The diagnosis document (without `checked_at`, which the caller stamps).
 pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
+    let credential_available = f.has_credential && (f.engine != "codex" || !f.refresh_failed);
     let mut checks = vec![
         record_check(vm),
-        credential_check(f.has_credential, f.refresh_failed),
+        credential_check(credential_available, f.refresh_failed),
     ];
     if let Some(n) = &f.node {
         checks.extend(n.checks.iter().cloned());
     }
     checks.push(egress_check(vm, f, ipv6_enabled));
-    checks.push(match &f.node {
-        Some(n) if n.ssh_unavailable => check(
-            "container",
-            "槽位容器",
-            "warn",
-            Some("container_unverified"),
-            "SSH 未连接，无法检查容器状态".into(),
-            None,
-        ),
-        _ => container_check(&f.container, f.internal),
-    });
+    if f.host_codex {
+        let has_id = truthy(vm.pointer("/codex/installation_id")) || truthy(vm.get("device_id"));
+        checks.push(if has_id {
+            check(
+                "identity",
+                "槽位身份",
+                "ok",
+                None,
+                "宿主机 Codex 身份已初始化".into(),
+                None,
+            )
+        } else {
+            check(
+                "identity",
+                "槽位身份",
+                "warn",
+                Some("identity_missing"),
+                "缺少 Codex device_id / installation_id，启动时将自动补全".into(),
+                None,
+            )
+        });
+    } else {
+        checks.push(match &f.node {
+            Some(n) if n.ssh_unavailable => check(
+                "container",
+                "槽位容器",
+                "warn",
+                Some("container_unverified"),
+                "SSH 未连接，无法检查容器状态".into(),
+                None,
+            ),
+            _ => container_check(&f.container, f.internal),
+        });
+    }
     checks.push(kernel_check(
         &f.engine,
         f.has_credential,
@@ -799,6 +949,79 @@ fn check_local_egress_helper(project_root: &str, proxy: &Value, ipv6_enabled: bo
     json!({ "ok": true })
 }
 
+/// The Codex kernel fact for [`kernel_check`]: health of the kernel actually serving the slot
+/// ([`crate::codex_supervisor::CodexKernelSupervisor::diagnose_kernel`], read-only). `mode` is the
+/// serving kernel's mode; `configured_mode` / `shared_account` are set when a shared-mode slot the
+/// shared daemon does not know (`404`) is served by a per-slot kernel (#4550).
+pub async fn codex_kernel_health(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm_id: &str,
+) -> Value {
+    codex_kernel_health_with_runtime_socket(sup, vm_id, None).await
+}
+
+/// Like [`codex_kernel_health`], resolving the slot's explicit socket in the same precedence as
+/// inference (`vm.kernel_socket` -> `vm.runtime.codex_kernel_socket`) so an aliased shared socket
+/// is rejected as a per-slot fallback and custom per-slot sockets are probed directly.
+pub async fn codex_kernel_health_for_vm(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm: &Value,
+) -> Value {
+    let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let runtime_socket = vm
+        .get("kernel_socket")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            vm.pointer("/runtime/codex_kernel_socket")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(Path::new);
+    codex_kernel_health_with_runtime_socket(sup, vm_id, runtime_socket).await
+}
+
+async fn codex_kernel_health_with_runtime_socket(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm_id: &str,
+    runtime_socket: Option<&Path>,
+) -> Value {
+    let d = sup
+        .diagnose_kernel_with_runtime_socket(vm_id, runtime_socket)
+        .await;
+    let h = d.health;
+    let ok = d.healthy
+        && crate::codex_supervisor::is_healthy_health_response(&h)
+        && (d.serving_mode != crate::codex_supervisor::CodexKernelMode::PerSlot
+            || crate::codex_supervisor::is_healthy_per_slot_response(&h, vm_id));
+    let err_msg = h.error.clone().or_else(|| {
+        crate::codex_supervisor::kernel_error_code(&h).or_else(|| {
+            h.json
+                .as_ref()
+                .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
+        })
+    });
+    let mut out = json!({
+        "ok": ok,
+        "mode": d.serving_mode.as_str(),
+        "status": h.status,
+        "error": err_msg,
+    });
+    if d.idle {
+        out["idle"] = json!(true);
+    }
+    if let Some(owner) = d.tracked_owner {
+        out["tracked_owner"] = json!(owner.as_str());
+    }
+    if let Some(missing) = d.shared_account_missing {
+        out["configured_mode"] = json!(sup.mode().as_str());
+        out["shared_account"] = json!(missing);
+    }
+    out
+}
+
 /// Gather live container, egress, kernel, and watchdog facts from [`SlotPlane`] and [`HostPlane`]
 /// and produce the full Node-parity diagnosis document (with `checked_at`).
 pub async fn diagnose_slot(
@@ -828,13 +1051,13 @@ pub async fn diagnose_slot(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let host_codex = vm2_slot::kind::uses_host_codex_runtime(&js_vm, &host.env);
     let mut f = Facts {
         engine: engine.to_owned(),
-        has_credential: vm_has_schedulable_credential(vm, now),
-        refresh_failed: vm2_panel::handlers::slots::availability::credential_refresh_failed_for_vm(
-            vm, now,
-        ),
+        has_credential: vm_has_schedulable_credential(&slots.project_root, vm, now),
+        refresh_failed: vm_credential_refresh_failed(vm, now),
         internal,
+        host_codex,
         ..Default::default()
     };
     if let Some(w) = slots.kernel_watch.get() {
@@ -844,7 +1067,9 @@ pub async fn diagnose_slot(
             .upgrade()
             .map_or(0, |wd| wd.restarts_in_window(&id));
     }
-    if vm2_hostports::host::node_id(vm).is_some() {
+    if host_codex {
+        f.kernel_health = codex_kernel_health_for_vm(&host.codex_supervisor, vm).await;
+    } else if vm2_hostports::host::node_id(vm).is_some() {
         let vm_obj = match &js_vm {
             JsValue::Object(o) => o.clone(),
             _ => JsObject::new(),
@@ -919,7 +1144,13 @@ pub async fn diagnose_slot(
             }
         }
     }
-    f.kernel_health = host.supervisor.health(vm, 1500).await;
+    if !host_codex {
+        if engine == "codex" {
+            f.kernel_health = codex_kernel_health_for_vm(&host.codex_supervisor, vm).await;
+        } else {
+            f.kernel_health = host.supervisor.health(vm, 1500).await;
+        }
+    }
     let mut out = diagnose(vm, &f, ipv6);
     if let Some(c) = f.container.get("__check").cloned() {
         if let Some(arr) = out["checks"].as_array_mut() {
@@ -947,4 +1178,305 @@ pub async fn diagnose_slot(
         *o = m;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_check<'a>(doc: &'a Value, id: &str) -> &'a Value {
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+    }
+
+    /// #4550: the five Codex kernel states `kernel_check` must keep apart.
+    #[test]
+    fn codex_kernel_check_tells_per_slot_fallback_from_a_down_kernel() {
+        // 1. Shared account registered and healthy.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({ "ok": true, "mode": "shared", "status": 200 }),
+            false,
+        );
+        assert_eq!(c["status"], "ok");
+        assert_eq!(c["code"], Value::Null);
+        assert_eq!(c["detail"]["mode"], "shared");
+
+        // 2. Shared account registered but unhealthy.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({ "ok": false, "mode": "shared", "status": 200 }),
+            false,
+        );
+        assert_eq!(c["status"], "error");
+        assert_eq!(c["code"], "codex_kernel_unhealthy");
+
+        // 3. Shared account 404, a live per-slot kernel serves the slot: warn, real mode shown.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": true,
+                "mode": "per-slot",
+                "status": 200,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "warn");
+        assert_eq!(c["code"], "codex_kernel_per_slot_fallback");
+        assert_eq!(c["detail"]["mode"], "per-slot");
+        assert_eq!(c["detail"]["configured_mode"], "shared");
+        assert_eq!(c["detail"]["shared_account"], "account_unknown");
+        assert!(c["message"].as_str().unwrap().contains("独立内核"));
+
+        // 4. Shared account 404 and no live per-slot kernel: still a failure.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": false,
+                "mode": "shared",
+                "status": 404,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "error");
+        assert_eq!(c["code"], "codex_kernel_unhealthy");
+
+        // 5. Credentialed, untracked slot with shared 404 and no live per-slot listener -> idle warn.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": false,
+                "idle": true,
+                "mode": "shared",
+                "status": 404,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "warn");
+        assert_eq!(c["code"], "codex_kernel_idle");
+        assert_eq!(c["detail"]["mode"], "shared");
+        assert_eq!(c["detail"]["shared_account"], "account_unknown");
+
+        // 6. No credential imported: the kernel is not expected to hold the account (skip, never idle).
+        let c = kernel_check(
+            "codex",
+            false,
+            &json!({ "ok": false, "idle": true, "mode": "shared", "status": 404 }),
+            false,
+        );
+        assert_eq!(c["status"], "skip");
+    }
+
+    /// The full document: a per-slot fallback is not the first failure (#4550 repro).
+    #[test]
+    fn codex_per_slot_fallback_does_not_fail_the_diagnosis() {
+        let vm = json!({
+            "id": "vm-example",
+            "status": "running",
+            "platform": "openai",
+            "family": "codex",
+            "codex_kernel": true,
+            "runtime": { "type": "host" },
+            "codex": { "has_access": true, "has_refresh": true, "installation_id": "fixture" },
+            "proxy": { "id": "px-example", "url": "socks5://203.0.113.7:1080" },
+        });
+        let mut f = Facts {
+            engine: "codex".into(),
+            has_credential: true,
+            host_codex: true,
+            egress: json!({ "ok": true }),
+            kernel_health: json!({
+                "ok": true,
+                "mode": "per-slot",
+                "status": 200,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            ..Default::default()
+        };
+        let d = diagnose(&vm, &f, false);
+        let k = find_check(&d, "kernel");
+        assert_eq!(k["code"], "codex_kernel_per_slot_fallback");
+        assert_eq!(d["first_failure"], Value::Null, "{d}");
+        assert_eq!(d["ok"], true);
+
+        f.kernel_health = json!({
+            "ok": false,
+            "mode": "shared",
+            "status": 404,
+            "error": "account_unknown",
+            "configured_mode": "shared",
+            "shared_account": "account_unknown",
+        });
+        let d = diagnose(&vm, &f, false);
+        assert_eq!(find_check(&d, "kernel")["code"], "codex_kernel_unhealthy");
+        assert_eq!(d["first_failure"], "kernel");
+    }
+
+    #[test]
+    fn codex_diagnose_credential_and_refresh_error_ignore_claude_stub() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-diagnose-codex-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.as_path();
+        let now = 1_700_000_000_000.0;
+
+        // 1. Codex slot without Codex credentials, even with vm.claude stub:
+        //    must report no_credential (NOT credential_refresh_failed from vm.claude stub).
+        let no_cred_vm = json!({
+            "id": "vm-cx-diag",
+            "status": "running",
+            "codex_kernel": true,
+            "claude": { "refresh_error": "credential_required", "expires_at": 1_000 },
+            "codex": {},
+            "proxy": { "id": "px1", "host": "127.0.0.1", "port": 1080 },
+        });
+        let has_cred = vm_has_schedulable_credential(root, &no_cred_vm, now);
+        let refresh_failed = vm_credential_refresh_failed(&no_cred_vm, now);
+        assert!(!has_cred);
+        assert!(!refresh_failed);
+        let doc = diagnose(
+            &no_cred_vm,
+            &Facts {
+                engine: "codex".into(),
+                has_credential: has_cred,
+                refresh_failed,
+                egress: json!({ "ok": true }),
+                container: json!({ "exists": true, "running": true }),
+                kernel_health: json!({ "ok": true }),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(find_check(&doc, "credential")["status"], "error");
+        assert_eq!(find_check(&doc, "credential")["code"], "no_credential");
+
+        // 2. Codex slot with vm.codex.refresh_error = oauth_revoked and no tokens -> credential_refresh_failed
+        let revoked_vm = json!({
+            "id": "vm-cx-diag",
+            "status": "running",
+            "codex_kernel": true,
+            "codex": { "refresh_error": "oauth_revoked", "has_access": false },
+            "proxy": { "id": "px1", "host": "127.0.0.1", "port": 1080 },
+        });
+        let has_cred = vm_has_schedulable_credential(root, &revoked_vm, now);
+        let refresh_failed = vm_credential_refresh_failed(&revoked_vm, now);
+        assert!(!has_cred);
+        assert!(refresh_failed);
+        let doc = diagnose(
+            &revoked_vm,
+            &Facts {
+                engine: "codex".into(),
+                has_credential: has_cred,
+                refresh_failed,
+                egress: json!({ "ok": true }),
+                container: json!({ "exists": true, "running": true }),
+                kernel_health: json!({ "ok": true }),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(
+            find_check(&doc, "credential")["code"],
+            "credential_refresh_failed"
+        );
+
+        // 3. Codex slot with codex-credentials.json -> credential check is ok
+        crate::cp_routes::vm_codex::write_codex_accounts(
+            root,
+            "vm-cx-diag",
+            &[json!({ "id": "a1", "access_token": "tok-live" })],
+        )
+        .unwrap();
+        let has_cred = vm_has_schedulable_credential(root, &no_cred_vm, now);
+        assert!(has_cred);
+        let doc = diagnose(
+            &no_cred_vm,
+            &Facts {
+                engine: "codex".into(),
+                has_credential: has_cred,
+                refresh_failed: false,
+                egress: json!({ "ok": true }),
+                container: json!({ "exists": true, "running": true }),
+                kernel_health: json!({ "ok": true }),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(find_check(&doc, "credential")["status"], "ok");
+        assert_eq!(doc["ok"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_diagnose_rejects_stale_credentials_after_refresh_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "kin-diagnose-stale-codex-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        crate::cp_routes::vm_codex::write_codex_accounts(
+            &root,
+            "vm-stale-codex",
+            &[json!({ "access_token": "old-access", "refresh_token": "old-refresh" })],
+        )
+        .unwrap();
+        let now = 1_700_000_000_000.0;
+        let mut checks = Vec::new();
+        for (code, expires_at, expected) in [
+            ("oauth_revoked", 1_700_003_600_000_i64, "error"),
+            ("refresh_rejected", 1_699_999_999_000, "error"),
+            ("refresh_rejected", 1_700_003_600_000, "ok"),
+        ] {
+            let revoked = code == "oauth_revoked";
+            let vm = json!({
+                "id": "vm-stale-codex",
+                "status": if revoked { "paused" } else { "running" },
+                "schedulable": !revoked,
+                "unschedulable": revoked.then(|| json!({ "reason": "oauth_revoked" })),
+                "codex_kernel": true,
+                "refresh_error": code,
+                "codex": {
+                    "has_access": true,
+                    "has_refresh": true,
+                    "expires_at": expires_at,
+                    "refresh_error": code
+                }
+            });
+            let doc = diagnose(
+                &vm,
+                &Facts {
+                    engine: "codex".into(),
+                    has_credential: vm_has_schedulable_credential(&root, &vm, now),
+                    refresh_failed: vm_credential_refresh_failed(&vm, now),
+                    ..Default::default()
+                },
+                false,
+            );
+            checks.push((code, expected, find_check(&doc, "credential").clone()));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        for (code, expected, check) in checks {
+            assert_eq!(check["status"], expected, "{code}");
+            if expected == "error" {
+                assert_eq!(check["code"], "credential_refresh_failed", "{code}");
+            }
+        }
+    }
 }

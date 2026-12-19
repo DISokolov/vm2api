@@ -1292,6 +1292,106 @@
   },
   {
    "method": "GET",
+   "path": "/api/panel/computer-specs",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/computer-specs",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/panel/computer-specs/:id",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/panel/computer-specs/:id",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/computer-databases",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/computer-databases",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/computer-databases/validate",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/computer-databases/clear",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/panel/computer-databases/:id",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/computer-databases/template",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/panel/distill",
    "aliases": [],
    "group": "panel",
@@ -3957,6 +4057,26 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5946",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/gemini/environments/:id/onboarding",
+   "aliases": [],
+   "group": "gemini_host",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/gemini/environments/:id/onboarding/retry",
+   "aliases": [],
+   "group": "gemini_host",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",

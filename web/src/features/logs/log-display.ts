@@ -26,13 +26,21 @@ export async function copyText(text: string) {
 const COMMITTED_FAILURE_BADGE =
   'bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-700'
 
+const OK_FINAL_STATES = new Set([
+  'verified',
+  'health-cache',
+  'warmup-intercept',
+  'desktop-connection-probe',
+])
+
 /**
  * Downstream already committed HTTP 2xx, but the stream ended in a failed
  * terminal — `incomplete`, or a `rejected` the gateway only learned about
  * mid-stream (a local kernel queue timeout, say). Same success/failure cut as
- * `chainItemStatus`: `verified` passes, any other recorded terminal does not.
- * An unrecorded terminal keeps the plain status colour, so older rows that
- * never stored one are not reclassified as failures.
+ * `chainItemStatus`: `verified` (plus historical local 200 short-circuits that
+ * wrote their `via` tag into `final_state`) passes, any other recorded terminal
+ * does not. An unrecorded terminal keeps the plain status colour, so older rows
+ * that never stored one are not reclassified as failures.
  */
 export function isCommittedFailure(
   statusCode: number | null,
@@ -44,7 +52,7 @@ export function isCommittedFailure(
     statusCode < 300 &&
     finalState != null &&
     finalState !== '' &&
-    finalState !== 'verified'
+    !OK_FINAL_STATES.has(finalState)
   )
 }
 
@@ -506,9 +514,13 @@ export function effectiveMultiplier(value: number | null): number | null {
     : null
 }
 
-/** fast：Anthropic speed=fast 或 OpenAI service_tier=priority。 */
+/** fast：Anthropic speed=fast 或 OpenAI service_tier=priority/fast。 */
 export function hasFastMode(row: UsageLogRow): boolean {
-  return row.speed === 'fast' || row.serviceTier === 'priority'
+  return (
+    row.speed === 'fast' ||
+    row.serviceTier === 'priority' ||
+    row.serviceTier === 'fast'
+  )
 }
 
 const MULTIPLIER_UP =
@@ -583,6 +595,7 @@ function parseGeminiModelForAudit(
     work = work.slice(0, suffix.index)
   }
   work = work.replace(/-thinking$/i, '')
+  if (work === 'gemini-4-helium') work = 'gemini-helium'
   return { base: work, effort }
 }
 
@@ -907,7 +920,9 @@ export function chainItemStatus(item: ProviderChainItem): ChainItemStatus {
   if (item.upstreamStatus != null) {
     return isSuccessStatus(item.upstreamStatus) ? 'success' : 'failure'
   }
-  if (item.terminalState === 'verified') return 'success'
+  if (item.terminalState && OK_FINAL_STATES.has(item.terminalState)) {
+    return 'success'
+  }
   if (item.terminalState) return 'failure'
   return 'pending'
 }
@@ -938,12 +953,42 @@ export function finalProviderName(row: UsageLogRow): string {
   return slotCodeFromLog(row)
 }
 
-/** 首次尝试的实测队列等待。历史总调度时间不能当作排队。 */
+/** Aggregate measured scheduling time across every attempt, including failed retries.
+ * Older Rust rows omit waitMs and store the inclusive total in schedulingMs.
+ */
+export function chainTimings(chain: readonly ProviderChainItem[]) {
+  const timings = chain.map((item) => {
+    const wait = measuredNonNeg(item.waitMs)
+    const queue = measuredNonNeg(item.queueWaitMs)
+    const scheduling = measuredNonNeg(item.schedulingMs)
+    if (wait == null) {
+      return {
+        waitMs: scheduling ?? queue,
+        queueWaitMs: queue,
+        schedulingMs:
+          scheduling != null && queue != null && scheduling >= queue
+            ? scheduling - queue
+            : null,
+      }
+    }
+    return { waitMs: wait, queueWaitMs: queue, schedulingMs: scheduling }
+  })
+  const sum = (key: 'waitMs' | 'queueWaitMs' | 'schedulingMs') => {
+    if (!timings.length || timings.some((t) => t[key] == null)) return null
+    return timings.reduce((total, t) => total + t[key]!, 0)
+  }
+  return {
+    waitMs: sum('waitMs'),
+    queueWaitMs: sum('queueWaitMs'),
+    schedulingMs: sum('schedulingMs'),
+  }
+}
+
+/** Actual queue residence across retries; missing measurements stay unknown. */
 export function queueWaitMs(
   chain: readonly ProviderChainItem[]
 ): number | null {
-  const wait = chain[0]?.queueWaitMs
-  return wait != null && wait >= 0 ? wait : null
+  return chainTimings(chain).queueWaitMs
 }
 
 // ---------- 延迟分解 ----------
@@ -993,11 +1038,18 @@ export function latencySegments(input: {
   if (firstByteMs != null && ttftMs != null && ttftMs < firstByteMs) return null
 
   const cap = firstByteMs ?? ttftMs
-  const wait = waitMs != null && cap != null && waitMs <= cap ? waitMs : 0
   const queue = measuredNonNeg(input.queueWaitMs)
   const scheduling = measuredNonNeg(input.schedulingMs)
+  const measuredWait =
+    waitMs ?? (queue != null && scheduling != null ? queue + scheduling : null)
+  const wait =
+    measuredWait != null && cap != null && measuredWait <= cap
+      ? measuredWait
+      : 0
   const split =
-    queue != null && scheduling != null && queue + scheduling <= wait + 1
+    queue != null &&
+    scheduling != null &&
+    Math.abs(queue + scheduling - wait) <= 1
   const prefill = firstByteMs != null ? firstByteMs - wait : 0
   const tokenWait =
     firstByteMs != null && ttftMs != null
@@ -1025,7 +1077,7 @@ export function latencySegments(input: {
   const generationLabel =
     firstByteMs != null && ttftMs != null ? '内容输出' : '上游输出时间'
   const parts: Array<[LatencySegment['key'], string, number, string]> = [
-    ['scheduling', '调度处理', split ? scheduling : 0, 'bg-indigo-500'],
+    ['scheduling', '调度与容量等待', split ? scheduling : 0, 'bg-indigo-500'],
     [
       'wait',
       split ? '排队等待' : '调度与排队（未拆分）',

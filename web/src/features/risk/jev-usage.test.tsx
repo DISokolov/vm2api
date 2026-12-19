@@ -1,12 +1,90 @@
+import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { RiskAuditPage } from './index'
 import { JevUsagePanel } from './jev-usage'
 import { usageMoney } from './jev-usage-format'
 import { jevKeyStatusTone } from './model'
 import { ModelSettings } from './model-settings'
 import { SessionBlockCopySettings } from './session-block-copy-settings'
 import { RiskStatus } from './status-panel'
+
+const riskHarness = vi.hoisted(() => ({
+  blockerStatus: 'idle' as 'idle' | 'blocked',
+  proceedSpy: vi.fn(),
+  resetSpy: vi.fn(),
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+}))
+
+vi.mock('@tanstack/react-router', () => ({
+  useSearch: () => ({ view: 'status', rule: 'distill' }),
+  useNavigate: () => vi.fn(),
+  useBlocker: () =>
+    riskHarness.blockerStatus === 'blocked'
+      ? {
+          status: 'blocked',
+          next: { routeId: '/_authenticated/vm', search: {} },
+          proceed: riskHarness.proceedSpy,
+          reset: riskHarness.resetSpy,
+        }
+      : { status: 'idle' },
+}))
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof riskHarness.confirmDialogs)[number]) => {
+      riskHarness.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='alert-dialog-content'>{children}</div>
+  ),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) => (
+    <h2>{children}</h2>
+  ),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+}))
 
 const passReasonState = {
   isLoading: false,
@@ -75,7 +153,7 @@ const counts = {
   estimated_cost_nano_usd: 0,
   unknown_cost_requests: 1,
 }
-function markup(errors = 0, open = true) {
+function markup(errors = 0, open = true, exceeded = false) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   })
@@ -109,8 +187,8 @@ function markup(errors = 0, open = true) {
             request_id: 'request-1',
             model: 'jev-1.14.0',
             key_fingerprint: 'abcdef123456',
-            http_status: 402,
-            outcome: 'http_error',
+            http_status: exceeded ? 400 : 402,
+            outcome: exceeded ? 'max_tokens_exceeded' : 'http_error',
             duration_ms: 9,
             input_tokens: null,
             output_tokens: null,
@@ -149,6 +227,10 @@ describe('JEV usage display', () => {
     expect(html).toContain('未返回')
     expect(html).toContain('未知')
     expect(html).not.toContain('role="alert"')
+  })
+  it('distinguishes a confirmed context limit from generic HTTP failures', () => {
+    expect(markup(0, true, true)).toContain('上下文超限')
+    expect(markup()).not.toContain('上下文超限')
   })
   it('folds by default while keeping summary meta in the trigger', () => {
     const html = markup(0, false)
@@ -404,6 +486,10 @@ describe('JEV prescreen advanced collapsible settings', () => {
           <ModelSettings onDirtyChange={() => {}} />
         </QueryClientProvider>
       )
+      expect(collapsed).toContain('jev-1.16.0')
+      expect(collapsed).toContain('TypeSafe 长上下文')
+      expect(collapsed).toContain('max="64000"')
+      expect(collapsed).toContain('max="8000"')
       expect(collapsed).toContain('前置小模型预筛')
       expect(collapsed).toContain('关闭')
       expect(collapsed).toContain('高级配置')
@@ -411,11 +497,42 @@ describe('JEV prescreen advanced collapsible settings', () => {
       expect(collapsed).not.toContain('jev-prescreen-api-key')
       expect(collapsed).not.toContain('jev-prescreen-system-prompt')
 
+      jevInterceptState.data = {
+        ...(jevInterceptState.data as object),
+        provider: 'laya',
+        model: 'jev-1.16.0',
+        endpoints: [
+          { base_url: 'http://127.0.0.1:8000' },
+          { base_url: 'https://api.typesafe.ai' },
+        ],
+        typesafe_long_context: true,
+        max_state_chars: 180000,
+        timeout_ms: 15000,
+      }
+      const mixed = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelSettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(mixed).not.toContain('TypeSafe 长上下文')
+      expect(mixed).toContain('value="64000"')
+      expect(mixed).toContain('value="8000"')
+      jevInterceptState.data = {
+        ...(jevInterceptState.data as object),
+        provider: 'jev',
+        endpoints: [
+          { base_url: 'https://api.typesafe.ai' },
+          { base_url: 'https://api.us.typesafe.ai/v1' },
+        ],
+      }
       const expanded = renderToStaticMarkup(
         <QueryClientProvider client={client}>
           <ModelSettings onDirtyChange={() => {}} defaultPrescreenOpen />
         </QueryClientProvider>
       )
+      expect(expanded).toContain('max="200000"')
+      expect(expanded).toContain('max="30000"')
+      expect(expanded).toContain('value="180000"')
       expect(expanded).toContain('启用前置小模型预筛')
       expect(expanded).toContain('jev-prescreen-base-url')
       expect(expanded).toContain('jev-prescreen-api-key')
@@ -423,6 +540,51 @@ describe('JEV prescreen advanced collapsible settings', () => {
       expect(expanded).not.toContain('type="password"')
       expect(expanded).toContain('masked-input')
     } finally {
+      client.clear()
+    }
+  })
+
+  it('replaces window.confirm leave prompt on RiskAuditPage with ConfirmDialog', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    const prevRefusal = refusalGuardsState.data
+    refusalGuardsState.data = undefined
+    riskHarness.confirmDialogs.length = 0
+    riskHarness.proceedSpy.mockReset()
+    riskHarness.resetSpy.mockReset()
+
+    try {
+      riskHarness.blockerStatus = 'idle'
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskAuditPage />
+        </QueryClientProvider>
+      )
+      expect(
+        riskHarness.confirmDialogs[riskHarness.confirmDialogs.length - 1]?.open
+      ).toBe(false)
+
+      riskHarness.blockerStatus = 'blocked'
+      const blockedHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskAuditPage />
+        </QueryClientProvider>
+      )
+      const dialog =
+        riskHarness.confirmDialogs[riskHarness.confirmDialogs.length - 1]
+      expect(dialog?.open).toBe(true)
+      expect(dialog?.title).toBe('放弃未保存的修改？')
+      expect(blockedHtml).toContain(
+        '有未保存的修改。离开会丢弃这些修改，确认离开？'
+      )
+      dialog?.onOpenChange(false)
+      expect(riskHarness.resetSpy).toHaveBeenCalledTimes(1)
+      dialog?.handleConfirm?.()
+      expect(riskHarness.proceedSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      refusalGuardsState.data = prevRefusal
+      riskHarness.blockerStatus = 'idle'
       client.clear()
     }
   })

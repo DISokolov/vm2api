@@ -238,6 +238,26 @@ pub struct SlotContext {
     pub tool_id_seed: Option<CompactString>,
     /// Optional virtual workspace path in the target slot.
     pub virtual_cwd: Option<String>,
+    /// Target slot's effective OS family (`"linux" | "darwin" | "win32"`), derived from
+    /// `computer_os` / `target_computer_os` / `machine_profile.os_family` (preserving non-Linux
+    /// KVM profiles when configured, defaulting to `"linux"` for legacy KVM slots).
+    #[serde(default)]
+    pub slot_os_family: Option<CompactString>,
+    /// Target slot's effective workspace root (e.g. `/home/<user>/work`, `/Users/<user>/work`,
+    /// `C:\Users\<user>\work`), used to auto-derive `<effective_work_root>/<project_slug>`
+    /// when a cross-OS `caller_cwd` arrives without an explicit `virtual_cwd`.
+    #[serde(default)]
+    pub effective_work_root: Option<String>,
+    /// Actual Linux guest/container `HOME` derived from `fingerprint.username` (`/home/<user>`),
+    /// which may differ from `effective_work_root`'s `machine_profile` persona username.
+    #[serde(default)]
+    pub slot_guest_home: Option<String>,
+    /// True when the target CRAG kernel advertises `caller_cwd_memory_align_v1` (deriving
+    /// `# Memory` from `caller_cwd` rather than legacy slot `effective_work_root`), allowing
+    /// same-OS under-home requests to skip legacy memory reverse aliases and keep the
+    /// zero-JSON-parse SSE fast path.
+    #[serde(default)]
+    pub crag_memory_aligns_to_caller_cwd: bool,
     /// Optional persona preset (`official` | `official_full` | `zero` | `custom`).
     pub persona_preset: Option<CompactString>,
     /// Optional target model override (e.g. from `Downgrade` gate or `endpoint.model_map`).
@@ -266,6 +286,10 @@ impl Default for SlotContext {
             sticky_rejected_betas: Vec::new(),
             tool_id_seed: None,
             virtual_cwd: None,
+            slot_os_family: None,
+            effective_work_root: None,
+            slot_guest_home: None,
+            crag_memory_aligns_to_caller_cwd: false,
             persona_preset: None,
             model_override: None,
             previous_message_id: None,

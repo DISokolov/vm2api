@@ -142,7 +142,7 @@
       "google.gemini.session": { "mode": "native", "enabled": true }
     },
     "pool": {
-      "strategy": "balanced",
+      "strategy": null,
       "accounts_per_daemon": 50,
       "daemon_fault_isolation": true,
       "max_concurrency_per_account": 10,
@@ -202,7 +202,7 @@
 
   "compatibility": {
     "count_tokens": true,
-    "count_tokens_mode": "calibrated",
+    "count_tokens_mode": "local",
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
     "craggemini_inbound_system_mode": "default",

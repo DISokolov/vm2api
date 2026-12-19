@@ -100,12 +100,18 @@ fn billing_window_of(
     vm: &Value,
     q: &Value,
 ) -> Value {
+    let codex = super::summary::is_codex_vm_val(vm);
+    let q = if codex {
+        &vm["codex_usage"]["quota"]
+    } else {
+        q
+    };
     json!({
         "account_id": account_id.cloned(),
         "vm_id": vm_id.cloned(),
         "reset_5h": super::js::or_null(&[q.get("reset_5h"), vm.get("reset_5h")]),
         "reset_7d": super::js::or_null(&[q.get("reset_7d"), vm.get("reset_7d")]),
-        "reset_7d_oi": super::js::or_null(&[q.get("reset_7d_oi"), vm.get("reset_7d_oi")]),
+        "reset_7d_oi": if codex { Value::Null } else { super::js::or_null(&[q.get("reset_7d_oi"), vm.get("reset_7d_oi")]) },
     })
 }
 
@@ -376,6 +382,13 @@ pub(crate) fn index_lifetime_accounts(billing: &Value) -> Option<HashMap<String,
     )
 }
 
+fn is_synthetic_lifecycle_source(lc: &Value) -> bool {
+    lc.get("load_source")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "backfill" | "traffic_auto_open"))
+}
+
 /// `applyLifetimeUsage(vm, index)`.
 pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
     let key = if truthy(vm.get("has_token")) {
@@ -388,25 +401,42 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
         None
     };
     let row = key.and_then(|key| index.get(&key).copied());
-    let archive_has_usage = row.is_some_and(|r| {
-        number_or0(r.get("total_cost")) > 0.0 || number_or0(r.get("total_tokens")) > 0.0
-    });
+    let archive_cost = number_or0(row.and_then(|r| r.get("total_cost")));
+    let archive_tokens = number_or0(row.and_then(|r| r.get("total_tokens")));
+    let archive_has_cost = archive_cost > 0.0;
+    let archive_has_usage = archive_has_cost || archive_tokens > 0.0;
+    // A zero-cost lifecycle (e.g. only failed/0-cost requests) must never shadow positive archived
+    // account spend. Synthetic lifecycles created mid-history (`backfill` / `traffic_auto_open`)
+    // also must not shadow larger archived spend on the same bound account.
     let lifecycle = vm.get("credential_lifecycle").filter(|lc| {
-        truthy(Some(lc))
-            && (!archive_has_usage
-                || ["requests", "total_cost", "total_tokens"]
-                    .iter()
-                    .any(|key| number_or0(lc.get(key)) > 0.0))
+        if !truthy(Some(lc)) {
+            return false;
+        }
+        if !archive_has_usage {
+            return true;
+        }
+        let lc_cost = number_or0(lc.get("total_cost"));
+        let lc_tokens = number_or0(lc.get("total_tokens"));
+        let has_matching_usage = if archive_has_cost {
+            lc_cost > 0.0
+        } else {
+            lc_cost > 0.0 || lc_tokens > 0.0
+        };
+        if !has_matching_usage {
+            return false;
+        }
+        !(is_synthetic_lifecycle_source(lc)
+            && (archive_cost > lc_cost || (archive_cost == lc_cost && archive_tokens > lc_tokens)))
     });
     let usage = match lifecycle {
         Some(lc) => json!({
-                "cost": num(number_or0(lc.get("total_cost"))),
-                "tokens": num(number_or0(lc.get("total_tokens"))),
-                "requests": num(number_or0(lc.get("requests"))),
+            "cost": num(number_or0(lc.get("total_cost"))),
+            "tokens": num(number_or0(lc.get("total_tokens"))),
+            "requests": num(number_or0(lc.get("requests"))),
         }),
         None => json!({
-            "cost": num(number_or0(row.and_then(|r| r.get("total_cost")))),
-            "tokens": num(number_or0(row.and_then(|r| r.get("total_tokens")))),
+            "cost": num(archive_cost),
+            "tokens": num(archive_tokens),
         }),
     };
     vm.insert("lifetime_usage".into(), usage);
@@ -441,6 +471,24 @@ mod tests {
     use crate::p10::dashboard::stamp_vm_billing_pub;
 
     #[test]
+    fn legacy_probe_and_live_header_keep_independent_clocks_and_billing_resets() {
+        let acc = json!({"account_id":"a", "vm_id":"slot", "unified":{
+            "quota_observed_at":{"official":{"5h":1800000002000_i64,"7d":1800000001000_i64}},
+            "official":{"5h":{"utilization":0.55,"reset":"2027-01-15T10:00:00Z"},
+                        "7d":{"utilization":1,"reset":"2027-01-16T11:00:00Z"}},
+            "headers":{"5h":{"utilization":0.12,"sampled_at":1800000001000_i64,"reset":"2027-01-15T09:00:00Z"},
+                       "7d":{"utilization":0,"sampled_at":1800000002000_i64,"reset":"2027-01-17T11:00:00Z"}}
+        }});
+        let now = 1_800_000_003_000.0;
+        let quota = quota_from_account(Some(&acc), None, now);
+        let windows = account_windows_for_billing(&[acc], &[], now);
+        assert_eq!(quota["utilization_5h"], 0.55);
+        assert_eq!(quota["utilization_7d"], 0);
+        assert_eq!(windows[0]["reset_5h"], "2027-01-15T10:00:00Z");
+        assert_eq!(windows[0]["reset_7d"], "2027-01-17T11:00:00Z");
+    }
+
+    #[test]
     fn list_detail_and_dashboard_agree_on_credential_and_account_totals() {
         let billing = json!({
             "lifetime_accounts": [
@@ -468,15 +516,31 @@ mod tests {
                 (Value::Null, archived.clone()),
                 (
                     json!({"requests": 0, "total_cost": 0, "total_tokens": 0}),
-                    archived,
+                    archived.clone(),
                 ),
                 (
-                    json!({"requests": 3}),
-                    json!({"cost": 0, "tokens": 0, "requests": 3}),
+                    json!({"requests": 3, "total_cost": 0, "total_tokens": 0}),
+                    archived.clone(),
+                ),
+                (
+                    json!({"requests": 10, "total_cost": 0, "total_tokens": 500}),
+                    archived.clone(),
+                ),
+                (
+                    json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5, "load_source": "backfill"}),
+                    archived.clone(),
+                ),
+                (
+                    json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5, "load_source": "traffic_auto_open"}),
+                    archived,
                 ),
                 (
                     json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5}),
                     json!({"cost": 2.5, "tokens": 180, "requests": 5}),
+                ),
+                (
+                    json!({"total_cost": 30, "total_tokens": 1500, "requests": 20, "load_source": "backfill"}),
+                    json!({"cost": 30, "tokens": 1500, "requests": 20}),
                 ),
             ] {
                 let facts = DetailFacts {
@@ -522,6 +586,22 @@ mod tests {
         assert_eq!(
             vms[0]["lifetime_usage"],
             json!({"cost": 0, "tokens": 0, "requests": 0})
+        );
+    }
+
+    #[test]
+    fn zero_cost_lifecycle_kept_when_account_has_no_archive_spend() {
+        let mut vms = [json!({
+            "id": "vm-01",
+            "has_token": true,
+            "account_uuid": "fresh-account",
+            "credential_lifecycle": {"requests": 3, "total_cost": 0, "total_tokens": 0}
+        })];
+        let billing = json!({"lifetime_accounts": []});
+        stamp_vm_billing(&mut vms, Some(&billing), 0.0);
+        assert_eq!(
+            vms[0]["lifetime_usage"],
+            json!({"cost": 0, "tokens": 0, "requests": 3})
         );
     }
 }

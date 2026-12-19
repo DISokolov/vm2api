@@ -492,6 +492,11 @@ pub enum SealedBlob {
         encrypted_content: String,
         summary: Vec<String>,
     },
+    /// Stream-only reservation for a Responses video callback. The final item is
+    /// carried as `Opaque(OpenAiResponses)`, just like its subsequent replay.
+    ResponsesVideoItemAdded {
+        item: Value,
+    },
     Opaque {
         proto: VendorProto,
         payload: Value,
@@ -502,7 +507,9 @@ impl SealedBlob {
     pub fn vendor_proto(&self) -> VendorProto {
         match self {
             Self::AnthropicRedactedThinking { .. } => VendorProto::Anthropic,
-            Self::ResponsesEncryptedContent { .. } => VendorProto::OpenAiResponses,
+            Self::ResponsesEncryptedContent { .. } | Self::ResponsesVideoItemAdded { .. } => {
+                VendorProto::OpenAiResponses
+            }
             Self::Opaque { proto, .. } => *proto,
         }
     }
@@ -535,6 +542,15 @@ pub fn is_remote_http_url_str(url: &str) -> bool {
         || trimmed
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// Returns `true` when `url` uses Codex/ChatGPT's native `sediment://` image asset URI scheme.
+#[inline]
+pub fn is_sediment_uri_str(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sediment://"))
 }
 
 impl MediaSource {
@@ -1064,6 +1080,16 @@ pub struct PlatformPassthrough {
     /// toolless continuation turns.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaced_tools: BTreeMap<String, (CompactString, String)>,
+    /// True when an OpenAI Responses request explicitly declared a top-level `tools` array
+    /// (even if empty `[]`), distinguishing full replacement from `input[].additional_tools`
+    /// incremental additions during `previous_response_id` expansion.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub responses_explicit_tools: bool,
+    /// True when `PreviousResponseStore::expand_into_request` locally materialized a
+    /// `previous_response_id` turn into flat IR, so downstream native Responses builders must
+    /// emit the expanded IR rather than passing the unexpanded raw inbound JSON through.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub responses_prev_expanded: bool,
     pub extra_fields: BTreeMap<String, Value>,
 }
 

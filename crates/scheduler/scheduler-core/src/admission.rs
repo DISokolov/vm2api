@@ -5,6 +5,7 @@
 //! so the console's 2-state view (`available [restricted sunk]` vs `unavailable`) never drifts
 //! from actual scheduling behavior.
 
+use crate::account_cap::AccountConcurrency;
 use crate::daily_gate::{DailySessionLedger, next_day_reset_ms, timezone_offset_minutes};
 use crate::node_state::{
     BAN_PROBE_MIN_INTERVAL_MS, COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS,
@@ -629,12 +630,18 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
             None => st.effective_max_quota_pct(now_ms) >= 90.0,
         },
         NodeType::CodexVm => {
+            if codex_has_spendable_credits(node, Some(st), now_ms) {
+                return false;
+            }
             let (lim5, lim7, block5, block7) =
                 effective_codex_limits(node, Some(st), &snap.raw.codex_quota);
             (block5 && st.effective_quota_5h_pct(now_ms) >= lim5)
                 || (block7 && st.effective_quota_7d_pct(now_ms) >= lim7)
         }
         NodeType::ApiEndpoint if is_codex_node(node) => {
+            if codex_has_spendable_credits(node, Some(st), now_ms) {
+                return false;
+            }
             let (lim5, lim7, block5, block7) =
                 effective_codex_limits(node, Some(st), &snap.raw.codex_quota);
             (block5 && st.effective_quota_5h_pct(now_ms) >= lim5)
@@ -749,13 +756,13 @@ fn evaluate_anthropic_gates(
             block_5h,
             u5,
             lim_5h,
-            st.and_then(|s| s.quota_reset_5h_at_ms),
+            st.and_then(|s| s.effective_quota_5h_reset_at_ms()),
         ),
         (
             block_7d,
             u7,
             lim_7d,
-            st.and_then(|s| s.quota_reset_7d_at_ms),
+            st.and_then(|s| s.effective_quota_7d_reset_at_ms()),
         ),
     ] {
         if enabled {
@@ -859,13 +866,36 @@ fn evaluate_anthropic_gates(
             return;
         }
 
+        // Independent Fable 7d_oi gate (#4073): the Fable window at its limit stops
+        // dispatching Fable requests only — other models keep their own 5h/7d gates.
+        // Respects real upstream `7d_oi` reset timestamps and bounded fallback expiries for
+        // reset-less rejections (#4590).
+        if policy.quota.fable_7d_gate && is_fable {
+            let u_fable = st
+                .map(|s| (s.effective_quota_fable_7d_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            if u_fable + eps >= 1.0 {
+                out.push_restrict(RestrictReason::QuotaGateReached);
+                out.restricted_band = out.restricted_band.max(2);
+                out.dispatchable_now = false;
+                if let Some(r) = st.and_then(|s| s.effective_quota_fable_7d_reset_at_ms()) {
+                    out.note_until(r, now_ms);
+                }
+                if out.exclude_reason.is_none() {
+                    out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                    out.exclude_detail = Some("fable_7d_gate".to_owned());
+                }
+                return;
+            }
+        }
+
         let weekly_split_enabled = effective_override
             .and_then(|o| o.weekly_split)
             .unwrap_or(policy.quota.weekly_split.enabled);
         if weekly_split_enabled {
             let share = policy.quota.weekly_split.fable_share.clamp(0.0, 1.0);
             let u_oi = st
-                .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
+                .map(|s| (s.effective_quota_fable_7d_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let fable_used = (u_oi * share).min(share);
             let regular_used = (u7 - fable_used).clamp(0.0, 1.0);
@@ -1078,6 +1108,31 @@ pub fn transient_ban_explain(st: &NodeMutable, now_ms: u64) -> Option<TransientB
     })
 }
 
+/// Fill the shared-account concurrency view on `metrics` for Codex nodes when
+/// `codex.quota.account_max_concurrency` is configured. Unset (`0`), a non-Codex node, or a
+/// per-slot fallback key leaves both fields at `0`, so every saturation check behaves exactly
+/// as before. An account at its cap makes `has_free_slot()` false with `ConcurrencyFull`,
+/// which is the same reason/band/queueing a node at its own concurrency cap gets.
+fn apply_account_concurrency(
+    snap: &IndexedSnapshot,
+    node: &BackendNodeConfig,
+    accounts: Option<&AccountConcurrency>,
+    metrics: &mut NodeMetricsSnapshot,
+) {
+    let cap = snap.raw.codex_quota.account_max_concurrency;
+    if cap == 0 {
+        return;
+    }
+    let Some(accounts) = accounts else {
+        return;
+    };
+    let Some(key) = AccountConcurrency::shared_key(node) else {
+        return;
+    };
+    metrics.account_in_flight = accounts.in_flight(&key);
+    metrics.account_max_concurrency = cap;
+}
+
 /// Core classification helper given already-locked cold `NodeMutable` (or `None` when node has no runtime state yet).
 #[allow(clippy::too_many_arguments)]
 pub fn classify_node_with_state(
@@ -1091,6 +1146,7 @@ pub fn classify_node_with_state(
     continuing_known_session: bool,
     continuing_own_session: bool,
     daily_ledger: Option<&DailySessionLedger>,
+    accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
     let mut cls = NodeClassification {
@@ -1112,11 +1168,13 @@ pub fn classify_node_with_state(
         transient_ban: st_opt.and_then(|st| transient_ban_explain(st, now_ms)),
     };
 
-    let metrics = match st_opt {
+    let mut metrics = match st_opt {
         Some(st) => st.snapshot_metrics_at(&node.capacity, now_ms),
         None => NodeMetricsSnapshot {
             in_flight: 0,
             max_concurrency: node.capacity.max_concurrency,
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions: 0,
             occupied_seats: 0,
             oldest_idle_held_ms: 0,
@@ -1130,8 +1188,11 @@ pub fn classify_node_with_state(
             soonest_reset_at_ms: None,
             sink_seq: 0,
             kernel_busy: false,
+            kernel_slots_full: false,
         },
     };
+    metrics.kernel_slots_full &= !continuing_own_session;
+    apply_account_concurrency(snap, node, accounts, &mut metrics);
 
     // --- 1. Hard Unavailable checks ---
     if !member.enabled {
@@ -1235,10 +1296,16 @@ pub fn classify_node_with_state(
                     } => {
                         let effective_until = until.max(st.node_cooldown_until_ms);
                         cls.note_until(effective_until, now_ms);
-                        format!(
-                            "transient_ban(cause={cause},left_ms={})",
-                            until.saturating_sub(now_ms)
-                        )
+                        let left_ms = until.saturating_sub(now_ms);
+                        match st.transient_ban_wait {
+                            // The ban window already elapsed and the expiry was extended to wait
+                            // on an external condition: `left_ms` is that wait, not a remaining
+                            // ban window, so the detail must name what the node is waiting for.
+                            Some(wait) => format!(
+                                "transient_ban(cause={cause},waiting={wait},left_ms={left_ms})"
+                            ),
+                            None => format!("transient_ban(cause={cause},left_ms={left_ms})"),
+                        }
                     }
                     TransientBanPhase::HalfOpen { .. } => {
                         if st.ban_probe_in_flight() {
@@ -1275,7 +1342,8 @@ pub fn classify_node_with_state(
     // - hard fault (5xx / transport / timeout / auth_error) -> Unavailable (HardFaultCooldown / AuthDead),
     //   preserving all-cooled probeOne.
     // - quota_exhausted -> Available + Restricted(QuotaGateReached) (Gemini forbids probeOne).
-    // - rate_limit_429 / overloaded_529 -> Available + Restricted(RateLimited429) (probeOne allowed).
+    // - rate_limit_429 -> Available + Restricted(RateLimited429); overloaded_529 ->
+    //   Available + Restricted(UpstreamOverloaded). probeOne allowed for both.
     if let Some(st) = st_opt {
         if st.node_cooldown_until_ms > now_ms {
             let reason_str = st.node_cooldown_reason.as_deref().unwrap_or("");
@@ -1293,8 +1361,18 @@ pub fn classify_node_with_state(
                     cls.probe_in_flight = st.probe_in_flight;
                     cls.last_probe_at_ms = st.last_probe_at_ms;
                 }
-            } else if reason_str == "rate_limit_429" || reason_str == "overloaded_529" {
+            } else if reason_str == "rate_limit_429" {
                 cls.push_restrict(RestrictReason::RateLimited429);
+                cls.restricted_band = 2;
+                cls.dispatchable_now = false;
+                cls.note_until(st.node_cooldown_until_ms, now_ms);
+                cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
+                cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
+                cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
+                cls.probe_in_flight = st.probe_in_flight;
+                cls.last_probe_at_ms = st.last_probe_at_ms;
+            } else if reason_str == "overloaded_529" {
+                cls.push_restrict(RestrictReason::UpstreamOverloaded);
                 cls.restricted_band = 2;
                 cls.dispatchable_now = false;
                 cls.note_until(st.node_cooldown_until_ms, now_ms);
@@ -1417,7 +1495,13 @@ pub fn classify_node_with_state(
             }
         }
         NodeType::CodexVm | NodeType::ApiEndpoint => {
-            if quota_soft_exhausted_with_state(node, st_opt, &metrics, &snap.raw.codex_quota) {
+            if quota_soft_exhausted_with_state(
+                node,
+                st_opt,
+                &metrics,
+                &snap.raw.codex_quota,
+                now_ms,
+            ) {
                 let (lim5, lim7, block5, block7) =
                     effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
                 if park_reason == Some("all_api_keys_cooling") {
@@ -1429,12 +1513,12 @@ pub fn classify_node_with_state(
                 cls.dispatchable_now = false;
                 if let Some(st) = st_opt {
                     if block5 && metrics.quota_util_5h_pct >= lim5 {
-                        if let Some(r5) = st.quota_reset_5h_at_ms {
+                        if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
                             cls.note_until(r5, now_ms);
                         }
                     }
                     if block7 && metrics.quota_util_7d_pct >= lim7 {
-                        if let Some(r7) = st.quota_reset_7d_at_ms {
+                        if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
                             cls.note_until(r7, now_ms);
                         }
                     }
@@ -1452,7 +1536,7 @@ pub fn classify_node_with_state(
                     ));
                 }
             } else if node.node_type == NodeType::CodexVm
-                && codex_new_sessions_blocked(node, st_opt, &metrics, &snap.raw.codex_quota)
+                && codex_new_sessions_blocked(node, st_opt, &metrics, &snap.raw.codex_quota, now_ms)
             {
                 cls.push_restrict(RestrictReason::NewSessionsBlocked);
                 if !continuing_own_session {
@@ -1467,10 +1551,16 @@ pub fn classify_node_with_state(
                             effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
                         let start = (snap.raw.codex_quota.new_session_ratio * 100.0) as f32;
                         if block5 && metrics.quota_util_5h_pct >= start {
-                            cls.note_until(st.quota_reset_5h_at_ms.unwrap_or(0), now_ms);
+                            cls.note_until(
+                                st.effective_quota_5h_reset_at_ms().unwrap_or(0),
+                                now_ms,
+                            );
                         }
                         if block7 && metrics.quota_util_7d_pct >= start {
-                            cls.note_until(st.quota_reset_7d_at_ms.unwrap_or(0), now_ms);
+                            cls.note_until(
+                                st.effective_quota_7d_reset_at_ms().unwrap_or(0),
+                                now_ms,
+                            );
                         }
                     }
                 }
@@ -1567,16 +1657,26 @@ pub fn classify_node_with_state(
             }
             None => {
                 let mut earliest_mc: Option<u64> = None;
+                let mut any_overloaded = false;
                 for mc in st.model_cooldowns.values() {
                     if mc.until_ms > now_ms {
                         earliest_mc = Some(match earliest_mc {
                             Some(prev) => prev.min(mc.until_ms),
                             None => mc.until_ms,
                         });
+                        if mc.reason.as_str() == "overloaded_529" {
+                            any_overloaded = true;
+                        }
                     }
                 }
                 if let Some(until) = earliest_mc {
-                    cls.push_restrict(RestrictReason::RateLimited429);
+                    // 529-overload cooldowns read as upstream overload, not as a per-account
+                    // 429; the panel badge must not say "429 限流" for provider overload.
+                    cls.push_restrict(if any_overloaded {
+                        RestrictReason::UpstreamOverloaded
+                    } else {
+                        RestrictReason::RateLimited429
+                    });
                     cls.restricted_band = cls.restricted_band.max(2);
                     cls.dispatchable_now = false;
                     cls.note_until(until, now_ms);
@@ -1617,12 +1717,25 @@ pub fn classify_node_with_state(
         cls.restricted_band = cls.restricted_band.max(1);
     }
 
-    // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation
+    // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation.
+    // Report each saturated condition with its own reason code instead of collapsing
+    // them into one `seats_full` (a node with 1/20 seats and full concurrency is NOT
+    // "seats full"). `seats_full` now means exactly the primary-session book is full
+    // (`active_primary_sessions >= max_primary_sessions`, cap > 0) — 会话占位 in
+    // panel wording; the physical sticky seat book keeps its own bookkeeping.
     if !metrics.has_free_slot() {
-        cls.push_restrict(RestrictReason::SeatsFull);
+        let mut saturation = SmallVec::new();
+        metrics.saturation_reasons(&mut saturation);
+        debug_assert!(
+            !saturation.is_empty(),
+            "!has_free_slot() must yield at least one saturation reason"
+        );
+        for reason in saturation {
+            cls.push_restrict(reason);
+        }
         cls.restricted_band = cls.restricted_band.max(2);
         if cls.dispatchable_now {
-            // Only seat-saturated (not blocked by quota/cooldown/active_hours/new_sessions):
+            // Only capacity-saturated (not blocked by quota/cooldown/active_hours/new_sessions):
             // stays admitted for PoolAdmissionQueue waiting!
             cls.waitable_seats = true;
         }
@@ -1636,6 +1749,7 @@ pub fn classify_node_with_state(
             &metrics,
             &snap.raw.codex_quota,
             continuing_own_session,
+            now_ms,
         )
     {
         cls.probe_eligible_until_ms = None;
@@ -1656,6 +1770,7 @@ pub fn classify_node(
     continuing_known_session: bool,
     continuing_own_session: bool,
     daily_ledger: Option<&DailySessionLedger>,
+    accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
     // Lock-free Stage 0 hot path: skip `NodeMutable` mutex completely when no cold flags/policies apply!
@@ -1668,7 +1783,8 @@ pub fn classify_node(
             || node.temp_unschedulable_until_ms.is_some()
             || node.quota_override.is_some()
             || !node.model_allowlist.is_empty()
-            || node.active_hours_window.is_some();
+            || node.active_hours_window.is_some()
+            || node.has_spendable_credits == Some(true);
 
         if member.enabled && node.enabled && !needs_anthropic && !needs_caps && !has_static_cold {
             let (_, _, _, flags) = rt.fast.load_packed();
@@ -1684,14 +1800,22 @@ pub fn classify_node(
                 && cd_until <= now_ms
                 && (earliest_held_exp == 0 || earliest_held_exp > now_ms)
             {
-                let metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
+                let mut metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
+                metrics.kernel_slots_full &= !continuing_own_session;
+                apply_account_concurrency(snap, node, accounts, &mut metrics);
                 let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
                 let has_policy = has_explicit_quota_policy(snap, node);
                 if !rpm_needs_prune
                     && (has_policy || metrics.max_quota_pct() < 85.0)
-                    && !quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota)
+                    && !quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota, now_ms)
                     && !(node.node_type == NodeType::CodexVm
-                        && codex_new_sessions_blocked(node, None, &metrics, &snap.raw.codex_quota))
+                        && codex_new_sessions_blocked(
+                            node,
+                            None,
+                            &metrics,
+                            &snap.raw.codex_quota,
+                            now_ms,
+                        ))
                 {
                     let mut cls = NodeClassification {
                         availability_state: PoolAvailabilityState::Available,
@@ -1716,7 +1840,13 @@ pub fn classify_node(
                         cls.restricted_band = cls.restricted_band.max(1);
                     }
                     if !metrics.has_free_slot() {
-                        cls.push_restrict(RestrictReason::SeatsFull);
+                        // Same per-condition breakdown as the cold path (2h): one reason
+                        // per saturated conjunct, not a collapsed `seats_full`.
+                        let mut saturation = SmallVec::new();
+                        metrics.saturation_reasons(&mut saturation);
+                        for reason in saturation {
+                            cls.push_restrict(reason);
+                        }
                         cls.restricted_band = cls.restricted_band.max(2);
                         cls.waitable_seats = true;
                     }
@@ -1740,6 +1870,7 @@ pub fn classify_node(
                 continuing_known_session,
                 continuing_own_session,
                 daily_ledger,
+                accounts,
                 now_ms,
             )
         }
@@ -1754,6 +1885,7 @@ pub fn classify_node(
             continuing_known_session,
             continuing_own_session,
             daily_ledger,
+            accounts,
             now_ms,
         ),
     }
@@ -1823,6 +1955,7 @@ pub fn filter_members_detailed<'a>(
         pool_last_probe_at_ms,
         0,
         collect_explain,
+        None,
     )
 }
 
@@ -1855,6 +1988,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     pool_last_probe_at_ms: Option<u64>,
     suppress_short_probe_window_ms: u64,
     collect_explain: bool,
+    accounts: Option<&AccountConcurrency>,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
     let mut admitted = Vec::with_capacity(pool.members.len());
     let mut excluded = Vec::new();
@@ -2095,6 +2229,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             continuing_known_session,
             continuing_own_session,
             daily_ledger,
+            accounts,
             now_ms,
         );
 
@@ -2396,7 +2531,11 @@ fn canonicalize_pool_model_id(raw: &str) -> String {
         "opus" => return "claude-opus-5".to_string(),
         "haiku" => return "claude-haiku-4-5-20251001".to_string(),
         "fable" => return "claude-fable-5".to_string(),
+        "gemini-4-helium" => return "gemini-helium".to_string(),
         _ => {}
+    }
+    if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+        return format!("gemini-helium-{rest}");
     }
     if lower.starts_with("claude-") {
         let bytes = lower.as_bytes();
@@ -2470,10 +2609,29 @@ pub fn classify_anthropic_model_tier(model: &str) -> Option<&'static str> {
     }
 }
 
+fn canonicalize_gemini_helium_alias(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "gemini-4-helium" {
+        Some("gemini-helium".to_owned())
+    } else if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+        Some(format!("gemini-helium-{rest}"))
+    } else if lower == "gemini-helium" || lower.starts_with("gemini-helium-") {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
 pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {
-    allowed
-        .iter()
-        .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(model))
+    let target_helium = canonicalize_gemini_helium_alias(model);
+    allowed.iter().any(|m| {
+        if m.as_str() == "*" || m.eq_ignore_ascii_case(model) {
+            return true;
+        }
+        target_helium
+            .as_deref()
+            .is_some_and(|t| canonicalize_gemini_helium_alias(m).as_deref() == Some(t))
+    })
 }
 
 /// Prefix-safe per-node `model_allowlist` matcher matching `slot-model-gate.mjs` rules
@@ -2587,16 +2745,41 @@ fn effective_codex_limits(
     (lim5, lim7, block5, block7)
 }
 
+/// Mirrors `hasSpendableCodexCredits(vm, now)` (`codex-usage.mjs:164-169`):
+/// a fresh reading (within `CODEX_CREDITS_TTL_MS`) with `has_credits || unlimited`
+/// waives the 5h/7d quota window gates while keeping explicit 429 cooldowns authoritative.
+pub(crate) fn codex_has_spendable_credits(
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+    now_ms: u64,
+) -> bool {
+    if !is_codex_node(node) {
+        return false;
+    }
+    let (spendable, expires_at_ms) = match st {
+        Some(s) if s.has_spendable_credits_live.is_some() => (
+            s.has_spendable_credits_live == Some(true),
+            s.codex_credits_expires_at_ms,
+        ),
+        _ => (
+            node.has_spendable_credits == Some(true),
+            node.codex_credits_expires_at_ms,
+        ),
+    };
+    spendable && expires_at_ms.is_some_and(|exp| exp > 0 && now_ms <= exp)
+}
+
 pub(crate) fn codex_probe_blocked(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
     continuing: bool,
+    now_ms: u64,
 ) -> bool {
     node.node_type == NodeType::CodexVm
-        && (quota_soft_exhausted_with_state(node, st, metrics, policy)
-            || (!continuing && codex_new_sessions_blocked(node, st, metrics, policy)))
+        && (quota_soft_exhausted_with_state(node, st, metrics, policy, now_ms)
+            || (!continuing && codex_new_sessions_blocked(node, st, metrics, policy, now_ms)))
 }
 
 fn codex_new_sessions_blocked(
@@ -2604,7 +2787,11 @@ fn codex_new_sessions_blocked(
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
+    now_ms: u64,
 ) -> bool {
+    if codex_has_spendable_credits(node, st, now_ms) {
+        return false;
+    }
     if !(0.3..=1.0).contains(&policy.new_session_ratio) {
         return false;
     }
@@ -2618,8 +2805,9 @@ fn quota_soft_exhausted_at(
     node: &BackendNodeConfig,
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
+    now_ms: u64,
 ) -> bool {
-    quota_soft_exhausted_with_state(node, None, metrics, policy)
+    quota_soft_exhausted_with_state(node, None, metrics, policy, now_ms)
 }
 
 fn quota_soft_exhausted_with_state(
@@ -2627,8 +2815,12 @@ fn quota_soft_exhausted_with_state(
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
+    now_ms: u64,
 ) -> bool {
     if matches!(node.node_type, NodeType::ClaudeVm | NodeType::GeminiEnv) {
+        return false;
+    }
+    if codex_has_spendable_credits(node, st, now_ms) {
         return false;
     }
     let (lim5, lim7, block5, block7) = effective_codex_limits(node, st, policy);
@@ -2670,6 +2862,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
     member: &PoolMemberConfig,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     daily_ledger: &DailySessionLedger,
+    accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> LiveMemberState<'a> {
     let base_tier = member.weight_tier_override.unwrap_or(5).clamp(1, 10);
@@ -2719,6 +2912,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         false,
         false,
         Some(daily_ledger),
+        accounts,
         now_ms,
     );
 
@@ -2763,6 +2957,302 @@ pub(crate) fn evaluate_pool_member_live<'a>(
 }
 
 #[cfg(test)]
+mod fable_7d_gate_tests {
+    use super::*;
+    use scheduler_proto::{
+        ConfigSnapshot, NodeCapacityConfig, NodeTelemetryUpdate, WeightTierMode,
+    };
+
+    fn node(id: &str) -> BackendNodeConfig {
+        BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        }
+    }
+
+    fn snap_with(policy: AnthropicQuotaPolicy) -> IndexedSnapshot {
+        IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                ..Default::default()
+            }],
+            anthropic_quota: Some(policy),
+            ..Default::default()
+        })
+    }
+
+    fn fable_req() -> AcquireRequest {
+        AcquireRequest {
+            model: CompactString::const_new("claude-fable-5-2"),
+            is_fable_model: true,
+            ..Default::default()
+        }
+    }
+
+    fn opus_req() -> AcquireRequest {
+        AcquireRequest {
+            model: CompactString::const_new("claude-opus-5-5"),
+            is_fable_model: false,
+            ..Default::default()
+        }
+    }
+
+    fn fable_window_full_state() -> Arc<NodeRuntimeState> {
+        let state = Arc::new(NodeRuntimeState::new());
+        state.apply_telemetry_synced(&NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:f1"),
+            quota_fable_util_7d_pct: Some(100.0),
+            quota_util_7d_pct: Some(60.0),
+            quota_util_5h_pct: Some(30.0),
+            ..Default::default()
+        });
+        state
+    }
+
+    /// #4073: with `fable_7d_gate` on, a full Fable window stops Fable dispatches only;
+    /// Opus on the same node keeps serving at its own 5h/7d levels.
+    #[test]
+    fn fable_window_full_gates_fable_only() {
+        let mut policy = AnthropicQuotaPolicy::default();
+        policy.quota.fable_7d_gate = true;
+        let snap = snap_with(policy);
+        let cfg = node("f1");
+        let member = PoolMemberConfig {
+            node_key: cfg.node_key.clone(),
+            node_type: cfg.node_type,
+            node_id: cfg.node_id.clone(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        };
+        let state = fable_window_full_state();
+        let st = state.inner.lock();
+        let st_ref = &*st;
+
+        let (fable_cls, _) = classify_node_with_state(
+            &snap,
+            &snap.raw.pools[0],
+            &member,
+            &cfg,
+            Some(st_ref),
+            Some(&fable_req()),
+            false,
+            false,
+            false,
+            None,
+            None,
+            1_000,
+        );
+        assert!(
+            !fable_cls.dispatchable_now
+                && fable_cls
+                    .restrict_reasons
+                    .contains(&RestrictReason::QuotaGateReached),
+            "fable request must be gated by the full fable window"
+        );
+
+        let (opus_cls, _) = classify_node_with_state(
+            &snap,
+            &snap.raw.pools[0],
+            &member,
+            &cfg,
+            Some(st_ref),
+            Some(&opus_req()),
+            false,
+            false,
+            false,
+            None,
+            None,
+            1_000,
+        );
+        assert!(
+            opus_cls.dispatchable_now,
+            "opus must keep serving at its own 5h/7d levels: {:?}",
+            opus_cls.restrict_reasons
+        );
+    }
+
+    /// Default off: the same full Fable window gates nothing by itself.
+    #[test]
+    fn fable_7d_gate_default_off_keeps_fable_dispatchable() {
+        let snap = snap_with(AnthropicQuotaPolicy::default());
+        let cfg = node("f1");
+        let member = PoolMemberConfig {
+            node_key: cfg.node_key.clone(),
+            node_type: cfg.node_type,
+            node_id: cfg.node_id.clone(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        };
+        let state = fable_window_full_state();
+        let st = state.inner.lock();
+        let (cls, _) = classify_node_with_state(
+            &snap,
+            &snap.raw.pools[0],
+            &member,
+            &cfg,
+            Some(&*st),
+            Some(&fable_req()),
+            false,
+            false,
+            false,
+            None,
+            None,
+            1_000,
+        );
+        assert!(
+            cls.dispatchable_now,
+            "default off: fable stays dispatchable, got {:?}",
+            cls.restrict_reasons
+        );
+    }
+}
+
+#[cfg(test)]
+mod overload_reason_split_tests {
+    use super::*;
+    use scheduler_proto::{ConfigSnapshot, NodeCapacityConfig, WeightTierMode};
+
+    fn codex_node(id: &str) -> BackendNodeConfig {
+        BackendNodeConfig {
+            node_key: CompactString::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Openai,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 10,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        }
+    }
+
+    fn snap_of(node: BackendNodeConfig) -> IndexedSnapshot {
+        IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![node.clone()],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool-ol"),
+                members: vec![PoolMemberConfig {
+                    node_key: node.node_key.clone(),
+                    node_type: node.node_type,
+                    node_id: node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// An `overloaded_529` node cooldown must badge as `UpstreamOverloaded`, never as the
+    /// per-account `RateLimited429`, while `rate_limit_429` keeps its legacy badge. The
+    /// panel reads these strings verbatim; conflating provider overload with account
+    /// rate-limiting misdirects ops triage.
+    #[test]
+    fn node_cooldown_529_badges_upstream_overloaded_not_429() {
+        let node = codex_node("ol-1");
+        let snap = snap_of(node.clone());
+        let pool = &snap.raw.pools[0];
+        let now_ms: u64 = 1_000;
+
+        for (reason, expect_overloaded) in [("overloaded_529", true), ("rate_limit_429", false)] {
+            let state = Arc::new(NodeRuntimeState::new());
+            {
+                let mut st = state.inner.lock();
+                st.node_cooldown_until_ms = now_ms + 60_000;
+                st.node_cooldown_reason = Some(CompactString::const_new(reason));
+                st.sync_fast(&state.fast);
+            }
+            let (cls, _) = classify_node_with_state(
+                &snap,
+                pool,
+                &pool.members[0],
+                &node,
+                Some(&state.inner.lock()),
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                now_ms,
+            );
+            assert!(cls.restricted, "{reason} must restrict");
+            assert_eq!(
+                cls.restrict_reasons
+                    .contains(&RestrictReason::UpstreamOverloaded),
+                expect_overloaded,
+                "{reason}: UpstreamOverloaded presence must be {expect_overloaded}, got {:?}",
+                cls.restrict_reasons
+            );
+            assert_eq!(
+                cls.restrict_reasons
+                    .contains(&RestrictReason::RateLimited429),
+                !expect_overloaded,
+                "{reason}: RateLimited429 presence must be {}",
+                !expect_overloaded
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod api_endpoint_protocol_tests {
     use super::*;
     use scheduler_proto::{ConfigSnapshot, NodeCapacityConfig, WeightTierMode};
@@ -2797,6 +3287,9 @@ mod api_endpoint_protocol_tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         }
     }
 
@@ -3062,5 +3555,166 @@ mod api_endpoint_protocol_tests {
             1_000,
         );
         assert!(adm6.is_empty());
+    }
+
+    #[test]
+    fn codex_spendable_credits_waive_5h_7d_quota_gates_until_ttl_expiry() {
+        let now = 1_700_000_000_000u64;
+        let credits_exp = now + scheduler_proto::CODEX_CREDITS_TTL_MS;
+
+        let mut node = BackendNodeConfig {
+            node_key: CompactString::const_new("codex_vm:c-credits-1"),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("c-credits-1"),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai_responses")),
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 10,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+
+        let make_snap = |n: BackendNodeConfig| {
+            IndexedSnapshot::from_config(ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![n],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("pool-codex"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:c-credits-1"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("c-credits-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        let snap = make_snap(node.clone());
+        let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        let state = Arc::new(NodeRuntimeState::new());
+        state.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_5h_pct: Some(100.0),
+            quota_util_7d_pct: Some(100.0),
+            quota_reset_5h_at_ms: Some(Some(now + 3_600_000)),
+            quota_reset_7d_at_ms: Some(Some(now + 86_400_000)),
+            ..Default::default()
+        });
+        nodes.insert(node.node_key.clone(), Arc::clone(&state));
+
+        let req = acq_req("gpt-5.4", ModelFamily::Openai, "openai_responses");
+
+        // 1. Without credits, 100% 5h/7d excludes the slot.
+        let (adm0, excl0) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, now);
+        assert!(adm0.is_empty());
+        assert!(
+            excl0
+                .iter()
+                .any(|e| e.node == node.node_key && e.reason == ExcludeReason::QuotaExhausted)
+        );
+
+        // 2. With fresh live spendable credits, 5h/7d soft quota gate is waived.
+        state.apply_telemetry_scoped_synced(
+            &scheduler_proto::NodeTelemetryUpdate {
+                node_key: node.node_key.clone(),
+                has_spendable_credits: Some(true),
+                codex_credits_expires_at_ms: Some(Some(credits_exp)),
+                codex_credits_balance: Some(Some(CompactString::const_new("15.00"))),
+                ..Default::default()
+            },
+            false,
+            scheduler_proto::TelemetrySource::DataPlane,
+        );
+        let (adm1, _) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, now + 10_000);
+        assert_eq!(adm1.len(), 1);
+        assert_eq!(adm1[0].node_key, node.node_key);
+        {
+            let st_ref = state.inner.lock();
+            let snap_m = st_ref.snapshot_metrics_at(&node.capacity, now + 10_000);
+            assert!(!codex_probe_blocked(
+                &node,
+                Some(&st_ref),
+                &snap_m,
+                &snap.raw.codex_quota,
+                false,
+                now + 10_000,
+            ));
+        }
+
+        // 3. Once the 10-minute credits TTL expires, the 5h/7d gate resumes blocking.
+        let (adm2, excl2) =
+            filter_members(&snap, &snap.raw.pools[0], &req, &nodes, credits_exp + 1);
+        assert!(adm2.is_empty());
+        assert!(
+            excl2
+                .iter()
+                .any(|e| e.node == node.node_key && e.reason == ExcludeReason::QuotaExhausted)
+        );
+
+        // 4. Explicit 429 cooldown is still enforced even while credits are fresh
+        //    (node enters `ExcludeReason::NodeCooldown`; only all-cooled `probeOne` may probe it).
+        {
+            let mut st_mut = state.inner.lock();
+            st_mut.node_cooldown_until_ms = now + 120_000;
+            st_mut.node_cooldown_reason = Some(CompactString::const_new("rate_limit_429"));
+            st_mut.probe_in_flight = true;
+            st_mut.sync_fast(&state.fast);
+        }
+        let (adm3, excl3) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, now + 10_000);
+        assert!(adm3.is_empty());
+        assert!(
+            excl3
+                .iter()
+                .any(|e| e.node == node.node_key && e.reason == ExcludeReason::NodeCooldown)
+        );
+
+        // 5. Static config credits also waive 5h/7d before any live telemetry arrives.
+        node.has_spendable_credits = Some(true);
+        node.codex_credits_expires_at_ms = Some(credits_exp);
+        let snap_static = make_snap(node.clone());
+        let nodes_static: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        let st_static_arc = Arc::new(NodeRuntimeState::new());
+        st_static_arc.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_5h_pct: Some(100.0),
+            quota_util_7d_pct: Some(100.0),
+            quota_reset_5h_at_ms: Some(Some(now + 3_600_000)),
+            quota_reset_7d_at_ms: Some(Some(now + 86_400_000)),
+            ..Default::default()
+        });
+        nodes_static.insert(node.node_key.clone(), st_static_arc);
+        let (adm4, _) = filter_members(
+            &snap_static,
+            &snap_static.raw.pools[0],
+            &req,
+            &nodes_static,
+            now + 5_000,
+        );
+        assert_eq!(adm4.len(), 1);
     }
 }

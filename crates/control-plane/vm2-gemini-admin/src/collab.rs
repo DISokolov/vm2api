@@ -175,10 +175,14 @@ pub trait PoolMembership: Send + Sync {
     fn remove_vm(&self, env_id: &str);
 }
 
-/// `terminal.issueTicket(id)` (the Gemini terminal bridge, src/terminal.rs).
+/// `terminal.issueTicket(id, { login })` (the Gemini terminal bridge, src/terminal.rs).
 #[async_trait]
 pub trait TerminalTickets: Send + Sync {
-    async fn issue_ticket(&self, env_id: &str) -> Result<Value, crate::error::PanelError>;
+    async fn issue_ticket(
+        &self,
+        env_id: &str,
+        login: bool,
+    ) -> Result<Value, crate::error::PanelError>;
 }
 
 /// `deadSlotReaper` (S9): when wired, Gemini auto-stop records go through it.
@@ -217,6 +221,10 @@ pub trait SchedulerView: Send + Sync {
     fn invalidate_catalog_cache(&self) {}
     /// `geminiScheduler?.clearRestriction?.(id)`.
     async fn clear_restriction(&self, _env_id: &str) {}
+    /// A completed authorization or in-place import replaces the old credential.
+    async fn credential_replaced(&self, env_id: &str) {
+        self.clear_restriction(env_id).await;
+    }
     /// `schedulerRuntime?.unrestNode?.(formatNodeKey('gemini_env', id), { clearBan })`.
     async fn unrest_env(&self, _env_id: &str, _clear_ban: bool) {}
     /// `triggerSchedulerSync(reason)` (`syncSchedulerConfig` / `syncConfigNow`).

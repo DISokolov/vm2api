@@ -70,6 +70,7 @@ use crate::kind::{
 use crate::machine_profile::{
     build_telemetry_identity_from_profile, to_public_slot_machine_profile,
 };
+use crate::machine_spec::normalize_computer_os;
 use crate::naming::worker_run_dir;
 use crate::owner::FileOwner;
 use crate::runfiles::{
@@ -557,6 +558,10 @@ fn caps_of<'a>(
     }
 }
 
+/// Capability advertised by CRAG kernels running companion PTY native TUI telemetry
+/// (native CC follows its natural cadence without an artificial 600s batching override).
+pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
+
 /// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
 pub fn supports_mode_b_adaptive_builders_kernel(
     manifest: Option<&JsObject>,
@@ -566,6 +571,54 @@ pub fn supports_mode_b_adaptive_builders_kernel(
         caps_of(manifest, capabilities),
         "mode_b_adaptive_builders_v1",
     )
+}
+
+/// True when the target CRAG kernel advertises companion PTY native TUI telemetry
+/// (`crag_native_tui_telemetry_v1`) so `kernel.json` omits the artificial 600s batching override.
+pub fn supports_crag_native_tui_telemetry_kernel(
+    manifest: Option<&JsObject>,
+    capabilities: Option<&JsValue>,
+) -> bool {
+    caps_include(
+        caps_of(manifest, capabilities),
+        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1,
+    )
+}
+
+fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
+    match v {
+        Some(c @ JsValue::Array(arr)) if !arr.is_empty() => Some(c),
+        _ => None,
+    }
+}
+
+/// Resolves whether a CRAG kernel supports `crag_native_tui_telemetry_v1` with manifest precedence:
+/// - Explicit non-empty `caps_arg` or an installed `manifest.capabilities` array is authoritative
+///   and MUST NOT be overridden by stale persisted capabilities on `target`.
+/// - Only when neither is present does lookup fall back across `target` (`capabilities`,
+///   `worker_status`, `workerStatus`, `runtime`, `kernel_installation`), skipping `null`,
+///   non-arrays, and empty arrays.
+pub fn resolve_crag_native_tui_telemetry_capability(
+    manifest: Option<&JsObject>,
+    caps_arg: Option<&JsValue>,
+    target: &JsValue,
+) -> bool {
+    if let Some(explicit) = non_empty_caps_array(caps_arg) {
+        return caps_include(Some(explicit), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+    }
+    if let Some(manifest_caps @ JsValue::Array(_)) = manifest.and_then(|m| m.get("capabilities")) {
+        return caps_include(Some(manifest_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+    }
+    let fallback = [
+        target.get("capabilities"),
+        get(target.get("worker_status"), "capabilities"),
+        get(target.get("workerStatus"), "capabilities"),
+        get(target.get("runtime"), "capabilities"),
+        get(target.get("kernel_installation"), "capabilities"),
+    ]
+    .into_iter()
+    .find_map(non_empty_caps_array);
+    caps_include(fallback, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(f64, f64, f64)> {
@@ -917,6 +970,13 @@ pub fn resolve_slot_claude(
                         cc.clone()
                     }
                 }
+                // Docker mounts cli-home at the slot user's home, which can differ from /home/kincli.
+                None if matches!(dataplane, Some("wrap" | "cc"))
+                    && runtime_kind(vm) == RuntimeKind::Docker =>
+                {
+                    let bin = if wrap { "cli-node" } else { "cc-node" };
+                    format!("{}/.kin/{bin}", slot_home(vm, mode, env))
+                }
                 None => if wrap {
                     CONTAINER_CLI_NODE_BIN
                 } else {
@@ -1173,11 +1233,17 @@ pub fn plan_kernel_config(
         get(target.get("workerStatus"), "capabilities"),
     ])
     .cloned();
-    let supports_mp = supports_slot_machine_profile_kernel(
-        manifest.as_ref(),
-        caps_arg.as_ref(),
-        opts.crag_version.as_ref().filter(|v| v.truthy()),
-    );
+    // A slot created with a computer system choice runs a kernel that reads the profile
+    // (`slot_machine_profile_v1`), even before `host_ready` reports its capabilities.
+    let chose_computer_os = ["target_computer_os", "computer_os"]
+        .iter()
+        .any(|k| normalize_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
+    let supports_mp = chose_computer_os
+        || supports_slot_machine_profile_kernel(
+            manifest.as_ref(),
+            caps_arg.as_ref(),
+            opts.crag_version.as_ref().filter(|v| v.truthy()),
+        );
     let emit_mp = active_mp.is_some() && supports_mp;
     let pick = |explicit: &Option<String>, key: &str| -> String {
         let explicit = explicit
@@ -1307,6 +1373,11 @@ pub fn plan_kernel_config(
         };
         let supports_b =
             supports_mode_b_adaptive_builders_kernel(manifest.as_ref(), caps_arg.as_ref());
+        let native_tui_telemetry = resolve_crag_native_tui_telemetry_capability(
+            manifest.as_ref(),
+            caps_arg.as_ref(),
+            &target,
+        );
         let slot_custom_os = claude.custom_os
             || claude.shared_store
             || (is_crag_debian13_kernel(&str_nullish(target.get("kernel")))
@@ -1367,9 +1438,11 @@ pub fn plan_kernel_config(
                 accept_native_setup = Some(JsValue::Object(t));
             }
         }
+        // A baked KVM node keeps the guest's own identity, except for a slot whose profile
+        // the kernel reads (the computer system it was created as must reach telemetry).
         let telemetry_identity = if telemetry.is_some()
             && slot_telemetry_enabled(&target)
-            && (!ctx.host.baked_kernel || kind != RuntimeKind::Kvm)
+            && (!ctx.host.baked_kernel || kind != RuntimeKind::Kvm || emit_mp)
         {
             match (&active_mp, emit_mp) {
                 (Some(mp), true) => {
@@ -1395,6 +1468,7 @@ pub fn plan_kernel_config(
             custom_os,
             custom_kvm,
             telemetry_identity,
+            native_tui_telemetry,
         }
     });
 
@@ -1970,4 +2044,166 @@ pub fn kernel_json_text(
     opts: &KernelOpts,
 ) -> String {
     config_text(&plan_kernel_config(ctx, record, vm, previous, secret, opts).config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_uses_mounted_home_unless_host_supplies_bins() {
+        let env = SlotEnv::default();
+        let mut ctx = KernelCtx {
+            project_root: "",
+            env: &env,
+            routing_file: None,
+            model_policy_models: None,
+            process_arch: "x64",
+            dev_kvm: false,
+            vhost_vsock_usable: false,
+            crag_claude_version: "",
+            host: HostShape::default(),
+            privilege: Privilege {
+                root: false,
+                gid: 0,
+            },
+        };
+        let resolve = |vm: &JsValue, ctx: &KernelCtx<'_>| {
+            resolve_slot_claude(
+                vm,
+                &JsValue::Null,
+                ctx,
+                "",
+                None,
+                &ModeOpts::default(),
+                None,
+                None,
+            )
+            .bin
+        };
+        let default_vm = jsjson::parse(r#"{"runtime_type":"docker","dataplane":"wrap"}"#).unwrap();
+        let custom_vm = jsjson::parse(
+            r#"{"runtime_type":"docker","dataplane":"wrap","fingerprint":{"username":"demo_user"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(&default_vm, &ctx), "/home/kincli/.kin/cli-node");
+        assert_eq!(resolve(&custom_vm, &ctx), "/home/demo_user/.kin/cli-node");
+
+        let cc_vm = jsjson::parse(
+            r#"{"runtime_type":"docker","dataplane":"cc","fingerprint":{"username":"demo_user"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(&cc_vm, &ctx), "/home/demo_user/.kin/cc-node");
+
+        ctx.host.bins = Some((
+            "/opt/kin-live/cli-node".into(),
+            "/opt/kin-live/cc-node".into(),
+        ));
+        assert_eq!(resolve(&custom_vm, &ctx), "/opt/kin-live/cli-node");
+    }
+
+    fn darwin_profile() -> JsObject {
+        crate::machine_profile::derive_slot_machine_profile(&crate::machine_profile::ProfileInput {
+            fallback_seed: "vm-07".into(),
+            os_family: "darwin".into(),
+            ..Default::default()
+        })
+    }
+
+    fn plan_for(vm: &JsValue, baked_kernel: bool) -> JsObject {
+        let env = SlotEnv::default();
+        let ctx = KernelCtx {
+            project_root: "/nonexistent-vm2-kernel-config",
+            env: &env,
+            routing_file: None,
+            model_policy_models: None,
+            process_arch: "x64",
+            dev_kvm: false,
+            vhost_vsock_usable: false,
+            crag_claude_version: "",
+            host: HostShape {
+                baked_kernel,
+                ..HostShape::default()
+            },
+            privilege: Privilege {
+                root: false,
+                gid: 0,
+            },
+        };
+        let opts = KernelOpts {
+            routing: Some(JsValue::Object(JsObject::new())),
+            ..KernelOpts::default()
+        };
+        plan_kernel_config(&ctx, vm, vm, &JsObject::new(), "tok", &opts).config
+    }
+
+    fn slot(extra: &[(&str, JsValue)]) -> JsValue {
+        let mut o = JsObject::new()
+            .with("id", "vm-07")
+            .with("dataplane", "wrap")
+            .with("machine_profile", darwin_profile())
+            .with(
+                "seed_policy",
+                JsObject::new().with("telemetry_disabled", false),
+            );
+        for (k, v) in extra {
+            o.set(*k, v.clone());
+        }
+        JsValue::Object(o)
+    }
+
+    /// A cli-node slot created as a macOS computer gets its profile in the first
+    /// kernel.json, before `host_ready` reports `slot_machine_profile_v1`.
+    #[test]
+    fn wrap_slot_with_a_computer_system_emits_profile_before_capabilities() {
+        let c = plan_for(&slot(&[("target_computer_os", "macos".into())]), false);
+        let mp = c.get("machine_profile").expect("machine_profile");
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
+        let id = c
+            .get("telemetry")
+            .and_then(|t| t.get("identity"))
+            .expect("telemetry.identity");
+        assert_eq!(id.get("platform"), Some(&JsValue::from("macos")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+
+        // Legacy slot (no computer system, no capability): unchanged, no profile.
+        let legacy = plan_for(&slot(&[]), false);
+        assert!(legacy.get("machine_profile").is_none());
+        assert!(
+            legacy
+                .get("telemetry")
+                .and_then(|t| t.get("identity"))
+                .is_none()
+        );
+    }
+
+    /// A baked-kernel KVM CRAG slot with a profile its kernel reads still passes the
+    /// profile identity to telemetry; without one the guest's identity is untouched.
+    #[test]
+    fn baked_kvm_crag_slot_keeps_the_profile_identity() {
+        let crag = |extra: &[(&str, JsValue)]| {
+            let mut all: Vec<(&str, JsValue)> = vec![
+                ("dataplane", "crag".into()),
+                ("crag_kernel_version", "v2".into()),
+                ("runtime", JsObject::new().with("type", "kvm").into()),
+            ];
+            all.extend(extra.iter().cloned());
+            slot(&all)
+        };
+        let c = plan_for(&crag(&[("computer_os", "macos".into())]), true);
+        let id = c
+            .get("telemetry")
+            .and_then(|t| t.get("identity"))
+            .expect("telemetry.identity");
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+        assert!(c.get("machine_profile").is_some());
+
+        let legacy = plan_for(&crag(&[]), true);
+        assert!(
+            legacy
+                .get("telemetry")
+                .and_then(|t| t.get("identity"))
+                .is_none()
+        );
+    }
 }

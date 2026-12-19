@@ -102,11 +102,19 @@ pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
         set(root, "redaction", red);
     }
     if let Some(compat) = plain_object(root.get("compatibility")) {
-        if compat.contains_key("craggemini_system_placement") {
+        let has_placement = compat.contains_key("craggemini_system_placement");
+        let has_ct_mode = compat.contains_key("count_tokens_mode");
+        if has_placement || has_ct_mode {
             let mut next = spread(root.get("compatibility"));
-            let placement =
-                normalize_craggemini_system_placement(compat.get("craggemini_system_placement"));
-            set(&mut next, "craggemini_system_placement", s(placement));
+            if has_placement {
+                let placement = normalize_craggemini_system_placement(
+                    compat.get("craggemini_system_placement"),
+                );
+                set(&mut next, "craggemini_system_placement", s(placement));
+            }
+            if has_ct_mode {
+                set(&mut next, "count_tokens_mode", s("local"));
+            }
             set(root, "compatibility", Value::Object(next));
         }
     }
@@ -142,16 +150,22 @@ const GEMINI_PROTOCOLS: [(&str, &str, bool); 5] = [
     ("google.gemini.session", "native", true),
 ];
 
-fn normalize_strategy(raw: Js<'_>, fallback: &str) -> String {
-    let value = as_str(raw)
-        .map(|v| js_lower(js_trim(v)))
-        .unwrap_or_default();
+pub fn canonical_strategy_token(raw: Js<'_>) -> Option<&'static str> {
+    let value = as_str(raw).map(|v| js_lower(js_trim(v)))?;
     match value.as_str() {
-        "fill" => "fill".to_owned(),
-        "cache_first" => "cache_first".to_owned(),
-        "balanced" | "round_robin" | "least_inflight_swrr" => "balanced".to_owned(),
-        _ => fallback.to_owned(),
+        "fill" => Some("fill"),
+        "cache_first" => Some("cache_first"),
+        "balanced" | "round_robin" | "least_inflight_swrr" => Some("balanced"),
+        _ => None,
     }
+}
+
+fn normalize_strategy(raw: Js<'_>, fallback: &str) -> String {
+    canonical_strategy_token(raw).unwrap_or(fallback).to_owned()
+}
+
+fn normalize_optional_strategy(raw: Js<'_>) -> Value {
+    canonical_strategy_token(raw).map(s).unwrap_or(Value::Null)
 }
 
 fn normalize_usage_probe_account_ids(raw: Js<'_>) -> Value {
@@ -229,7 +243,7 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     let mut pool = Obj::new();
     pool.insert(
         "strategy".into(),
-        s(&normalize_strategy(p("strategy"), "balanced")),
+        normalize_optional_strategy(p("strategy")),
     );
     pool.insert(
         "accounts_per_daemon".into(),
@@ -772,7 +786,7 @@ pub fn normalize_pool_routing(pool: Js<'_>) -> Value {
         if matches!(v, Some(Value::Null)) || eq_str(v, "") {
             delete(&mut next, "unbound_idle_first_window_seconds");
         } else {
-            let w = clamp_number(v, 3600.0, 0.0, 86_400.0);
+            let w = clamp_number(v, 300.0, 0.0, 86_400.0);
             set(&mut next, "unbound_idle_first_window_seconds", number(w));
         }
     }
@@ -844,6 +858,22 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
     u8::from_str_radix(&raw[0..2], 16).is_ok_and(|first| first & 1 == 0)
 }
 
+/// Simulated computer systems a new slot can be stamped as (`routing.vm.default_computer_os`).
+pub const COMPUTER_OS_OPTIONS: [&str; 4] = ["macos", "linux", "windows", "auto"];
+/// `routing.vm.default_computer_os` when absent or invalid.
+pub const DEFAULT_COMPUTER_OS: &str = "macos";
+
+/// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
+pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
+    match js_lower(js_trim(raw?)).as_str() {
+        "macos" | "darwin" => Some("macos"),
+        "linux" => Some("linux"),
+        "windows" | "win32" => Some("windows"),
+        "auto" => Some("auto"),
+        _ => None,
+    }
+}
+
 /// vm/machine-spec.mjs:217 `normalizeVmConfig`.
 pub fn normalize_vm_config(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
@@ -893,6 +923,8 @@ pub fn normalize_vm_config(raw: Js<'_>) -> Value {
         _ => "host",
     };
     let default_runtime = one_of(as_str(g("default_runtime")), &["docker", "kvm"], "docker");
+    let default_computer_os =
+        normalize_computer_os(as_str(g("default_computer_os"))).unwrap_or(DEFAULT_COMPUTER_OS);
     let mac_oui = if mac_oui_ok(g("mac_oui")) {
         js_lower(js_trim(&to_js_string(g("mac_oui"))))
     } else {
@@ -915,6 +947,7 @@ pub fn normalize_vm_config(raw: Js<'_>) -> Value {
         "default_platform": default_platform,
         "default_dataplane": default_dataplane,
         "default_runtime": default_runtime,
+        "default_computer_os": default_computer_os,
         "default_kernel": default_kernel,
         "default_region": default_region,
         "default_locale": default_locale,
@@ -1198,6 +1231,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_macos() {
+        let pick = |raw: Value| normalize_vm_config(Some(&raw))["default_computer_os"].clone();
+        assert_eq!(normalize_vm_config(None)["default_computer_os"], "macos");
+        assert_eq!(pick(json!({})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": " Linux "})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "win32"})), "windows");
+        assert_eq!(pick(json!({"default_computer_os": "windows"})), "windows");
+        assert_eq!(pick(json!({"default_computer_os": "auto"})), "auto");
+        assert_eq!(pick(json!({"default_computer_os": "beos"})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": 3})), "macos");
+    }
+
+    #[test]
     fn account_cap_matches_gateway_defaults_and_legacy_switch_budget() {
         assert_eq!(max_accounts_per_request(None), 4.0);
         for (failover, expected) in [
@@ -1212,5 +1259,58 @@ mod tests {
         ] {
             assert_eq!(max_accounts_per_request(Some(&failover)), expected);
         }
+    }
+
+    #[test]
+    fn gemini_routing_strategy_is_optional_and_normalizes_aliases_and_inherit() {
+        assert_eq!(
+            normalize_gemini_routing(None)["pool"]["strategy"],
+            Value::Null
+        );
+        for raw in [
+            json!(null),
+            json!(""),
+            json!("inherit"),
+            json!(" InHeRiT "),
+            json!("bogus"),
+            json!(123),
+        ] {
+            let norm = normalize_gemini_routing(Some(&json!({ "pool": { "strategy": raw } })));
+            assert_eq!(norm["pool"]["strategy"], Value::Null, "raw={raw}");
+        }
+        for (raw, expected) in [
+            (json!("fill"), json!("fill")),
+            (json!(" FILL "), json!("fill")),
+            (json!("cache_first"), json!("cache_first")),
+            (json!("balanced"), json!("balanced")),
+            (json!("round_robin"), json!("balanced")),
+            (json!("least_inflight_swrr"), json!("balanced")),
+        ] {
+            let norm = normalize_gemini_routing(Some(&json!({ "pool": { "strategy": raw } })));
+            assert_eq!(norm["pool"]["strategy"], expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn pool_routing_unbound_idle_first_clamps_with_300_fallback() {
+        let omitted = normalize_pool_routing(Some(&json!({ "strategy": "cache_first" })));
+        assert_eq!(omitted.get("unbound_idle_first_window_seconds"), None);
+
+        let cleared =
+            normalize_pool_routing(Some(&json!({ "unbound_idle_first_window_seconds": null })));
+        assert_eq!(cleared.get("unbound_idle_first_window_seconds"), None);
+
+        let invalid =
+            normalize_pool_routing(Some(&json!({ "unbound_idle_first_window_seconds": "bad" })));
+        assert_eq!(
+            invalid.get("unbound_idle_first_window_seconds"),
+            Some(&json!(300))
+        );
+
+        let zero = normalize_pool_routing(Some(&json!({ "unbound_idle_first_window_seconds": 0 })));
+        assert_eq!(
+            zero.get("unbound_idle_first_window_seconds"),
+            Some(&json!(0))
+        );
     }
 }

@@ -32,7 +32,7 @@ import {
 } from 'lucide-react'
 import { credentialRegistrationOf } from '@/lib/cred-type'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
-import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
+import { fmtAgo, fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
 import {
   geminiAccountStatus,
   geminiBusinessEvidenceValid,
@@ -77,6 +77,7 @@ import {
   vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
+  warmupPhaseLabel,
 } from '@/lib/vm-status'
 import {
   sumVmLifetimeUsage,
@@ -816,6 +817,9 @@ function QuotaCell({
   now: number
   theme?: VmPageTheme
 }) {
+  if (w && w.key !== windowKey) {
+    return <HeatQuotaTile vm={vm} windowKey={w.key} w={w} now={now} compact />
+  }
   if (theme === 'ops') {
     return (
       <HeatQuotaTile
@@ -914,6 +918,7 @@ type RowData = {
   hOk: number
   hReq: number
   win: Partial<Record<WindowKey, WindowReadout>>
+  custom: WindowReadout[]
   today: number
   seatsUsed: number | null
   seatsMax: number | null
@@ -924,11 +929,12 @@ type RowData = {
   perReq: number | null
 }
 
-function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
+function rowData(vm: Vm, accounts?: UsageAccountRow[], now = 0): RowData {
   const [, d7, total] = vmCostLedger(vm, accounts)
   const week = vmWeekOutcome(vm, accounts)
   const win: RowData['win'] = {}
-  for (const w of vmWindows(vm)) win[w.key] = w
+  const windows = vmWindows(vm, now)
+  for (const w of windows) win[w.key] = w
   const h = healthSummary(vm.health_24h)
   return {
     vm,
@@ -936,6 +942,7 @@ function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
     hOk: h.ok,
     hReq: h.req,
     win,
+    custom: windows.filter((w) => !['5h', '7d', 'fable'].includes(w.key)),
     today: vmTodayStats(vm, accounts).req,
     seatsUsed:
       vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
@@ -1104,7 +1111,7 @@ const COLS: Col[] = [
       <QuotaCell
         vm={r.vm}
         windowKey='5h'
-        w={r.win['5h']}
+        w={r.win['5h'] ?? r.custom[0]}
         now={now}
         theme={ctx.theme}
       />
@@ -1118,7 +1125,7 @@ const COLS: Col[] = [
       <QuotaCell
         vm={r.vm}
         windowKey='7d'
-        w={r.win['7d']}
+        w={r.win['7d'] ?? r.custom[r.win['5h'] ? 0 : 1]}
         now={now}
         theme={ctx.theme}
       />
@@ -1390,9 +1397,9 @@ function AccountBadges({
                 ? 'bg-amber-200 text-amber-900 dark:bg-amber-400/20 dark:text-amber-300'
                 : 'bg-sky-200 text-sky-900 dark:bg-sky-400/20 dark:text-sky-300'
           )}
-          title={`预热中 · ${vm.warmup.accumulated_minutes}min · 目标 ${vm.warmup.target_rpm} RPM${vm.warmup.last_fatal_at ? ` · 近窗致命错误 ${vm.warmup.last_fatal_at}` : ''}`}
+          title={`${warmupPhaseLabel[vm.warmup.phase]} · 累计 ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM${vm.warmup.last_fatal_at ? ` · 最近一次严重错误 ${fmtExpiresAt(vm.warmup.last_fatal_at)}` : ''}`}
         >
-          预热
+          {warmupPhaseLabel[vm.warmup.phase]}
         </span>
       ) : null}
       <NodePoolBadges
@@ -1970,7 +1977,7 @@ export function VmTable({
   const pureGemini = vms.length > 0 && vms.every((vm) => Boolean(vm.gemini))
 
   const rows = useMemo(() => {
-    const list = vms.map((vm) => rowData(vm, accounts))
+    const list = vms.map((vm) => rowData(vm, accounts, now))
     if (!sort) return list
     const f =
       sort.key === 'fable' && pureGemini
@@ -2000,7 +2007,7 @@ export function VmTable({
         return sort.dir * (a.v - b.v) || a.i - b.i
       })
       .map((x) => x.r)
-  }, [vms, accounts, sort, pureGemini])
+  }, [vms, accounts, sort, pureGemini, now])
 
   const total = useMemo(() => aggregate(rows, accounts), [rows, accounts])
   const colCtx: ColCtx = {

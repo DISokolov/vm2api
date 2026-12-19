@@ -33,6 +33,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
+mod slot_identity;
+pub use slot_identity::{
+    ResolvedCodexSlotIdentity, inject_codex_identity_options, resolve_codex_slot_identity,
+};
+
 pub struct CodexUpstreamResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -46,6 +51,7 @@ pub enum CodexBodyStream {
         finished: bool,
     },
     Http(ApiDirectBodyStream),
+    Channel(tokio::sync::mpsc::Receiver<Result<Bytes, UpstreamStreamError>>),
     Buffered(Option<Bytes>),
 }
 
@@ -53,6 +59,7 @@ impl CodexBodyStream {
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
         match self {
             Self::Http(s) => s.next_chunk().await,
+            Self::Channel(rx) => rx.recv().await,
             Self::Buffered(slot) => slot.take().filter(|b| !b.is_empty()).map(Ok),
             Self::Uds {
                 incoming,
@@ -137,7 +144,22 @@ pub const CODEX_CAP_FILES_UPLOAD: &str = "files_upload";
 pub const CODEX_CAP_REALTIME_CALLS: &str = "realtime_calls";
 pub const CODEX_KERNEL_FILES_PATH: &str = "/internal/v1/codex/files";
 pub const CODEX_KERNEL_REALTIME_CALLS_PATH: &str = "/internal/v1/codex/realtime/calls";
+pub const CODEX_KERNEL_INTERRUPT_PATH: &str = "/internal/v1/interrupt";
+pub const CODEX_KERNEL_CANCEL_PATH: &str = "/internal/v1/cancel";
 pub const HEADER_KIN_REALTIME_CALL_ID: &str = "x-kin-realtime-call-id";
+
+/// Outcome of a graceful turn interrupt (`POST /internal/v1/interrupt`) sent to `kin-codex-kernel`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodexInterruptOutcome {
+    /// Kernel accepted and forwarded `response.interrupt` upstream (`204 No Content`).
+    Accepted,
+    /// Turn was not interruptible, mismatched, or already finished (`409 Conflict`).
+    Conflict,
+    /// Legacy kernel does not expose `/internal/v1/interrupt` (`404`/`405`/`501`).
+    Unsupported,
+    /// Transport error, timeout, or unexpected HTTP status.
+    Failed,
+}
 
 /// Structured error returned by Codex kernel feature endpoints (`/files`, `/realtime/*`)
 /// so callers map capability gaps cleanly to 501 and unreachable kernels to 503.
@@ -701,6 +723,8 @@ pub struct CodexUdsJsonResponse {
     pub error: Option<String>,
 }
 
+const UDS_NOT_LISTENING_PREFIX: &str = "uds connect failed (not_listening):";
+
 impl CodexUdsJsonResponse {
     pub fn transport_err(msg: impl Into<String>) -> Self {
         Self {
@@ -710,6 +734,20 @@ impl CodexUdsJsonResponse {
             raw: String::new(),
             error: Some(msg.into()),
         }
+    }
+
+    pub fn not_listening_err(msg: impl std::fmt::Display) -> Self {
+        Self::transport_err(format!("{UDS_NOT_LISTENING_PREFIX} {msg}"))
+    }
+
+    /// True only when `UnixStream::connect` failed with `ENOENT` / `ECONNREFUSED` / non-socket
+    /// file, proving no live process is listening on the socket path.
+    pub fn is_not_listening(&self) -> bool {
+        self.status == 0
+            && self
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(UDS_NOT_LISTENING_PREFIX))
     }
 }
 
@@ -740,6 +778,16 @@ pub async fn codex_uds_json_request(
     let stream = match tokio::time::timeout(timeout, connect_fut).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
+            use std::os::unix::fs::FileTypeExt;
+            let not_socket_file =
+                std::fs::symlink_metadata(sock_path).is_ok_and(|m| !m.file_type().is_socket());
+            let not_listening = matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) || not_socket_file;
+            if not_listening {
+                return CodexUdsJsonResponse::not_listening_err(e);
+            }
             return CodexUdsJsonResponse::transport_err(format!("uds connect failed: {e}"));
         }
         Err(_) => {
@@ -832,17 +880,25 @@ pub async fn codex_uds_json_request(
         }
     };
     let raw = String::from_utf8_lossy(&bytes).into_owned();
-    let json = if raw.trim().is_empty() {
-        None
+    let (json, invalid_json) = if raw.trim().is_empty() {
+        (None, false)
     } else {
-        serde_json::from_str::<serde_json::Value>(&raw).ok()
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => (Some(v), false),
+            Err(_) => (None, true),
+        }
     };
+    let is_2xx = (200..300).contains(&status);
     CodexUdsJsonResponse {
         status,
-        ok: (200..300).contains(&status),
+        ok: is_2xx && !invalid_json,
         json,
         raw,
-        error: None,
+        error: if is_2xx && invalid_json {
+            Some("invalid_json".to_owned())
+        } else {
+            None
+        },
     }
 }
 
@@ -908,8 +964,10 @@ pub struct CodexUdsClient {
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
     http_bridge: Arc<ApiDirectClient>,
+    direct_ws_http: Arc<crate::codex_ws::CodexDirectWsHttpTransport>,
     pool: DashMap<PathBuf, VecDeque<PooledUdsSender>>,
     shared_account_gens: DashMap<(PathBuf, String), (u64, Option<u64>, Instant)>,
+    shared_account_gen_inflight: DashMap<PathBuf, Arc<tokio::sync::Notify>>,
     kernel_capabilities: DashMap<String, (HashSet<String>, Instant)>,
     connect_timeout: Duration,
     idle_ttl: Duration,
@@ -926,13 +984,19 @@ impl CodexUdsClient {
             project_root,
             fleet_store,
             http_bridge,
+            direct_ws_http: Arc::new(crate::codex_ws::CodexDirectWsHttpTransport::default()),
             pool: DashMap::new(),
             shared_account_gens: DashMap::new(),
+            shared_account_gen_inflight: DashMap::new(),
             kernel_capabilities: DashMap::new(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
         }
+    }
+
+    pub fn direct_ws_http(&self) -> &Arc<crate::codex_ws::CodexDirectWsHttpTransport> {
+        &self.direct_ws_http
     }
 
     pub fn with_direct_dialer(mut self, dialer: Arc<ClusterDirectDialer>) -> Self {
@@ -1016,6 +1080,12 @@ impl CodexUdsClient {
             });
 
         (sock_path, token)
+    }
+
+    /// Returns `true` when this Codex VM routes through the ABI 2 shared kernel daemon
+    /// (sole credential writer — host-side OAuth refresh MUST NOT run on this target).
+    pub fn is_shared_target(&self, vm: &VmRuntimeRecord) -> bool {
+        self.resolve_codex_target(vm).is_shared
     }
 
     fn resolve_codex_target(&self, vm: &VmRuntimeRecord) -> ResolvedCodexTarget {
@@ -1128,12 +1198,67 @@ impl CodexUdsClient {
         if ref_clean.is_empty() {
             return None;
         }
-        let cache_key = (sock_path.to_path_buf(), ref_clean.to_owned());
+        let sock_key = sock_path.to_path_buf();
+        let cache_key = (sock_key.clone(), ref_clean.to_owned());
         let now = Instant::now();
         if !force_refresh {
             if let Some(entry) = self.shared_account_gens.get(&cache_key) {
                 let (env_gen, binding_gen, fetched_at) = *entry.value();
                 if now.duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL && env_gen >= 1 {
+                    return Some((env_gen, binding_gen));
+                }
+            }
+        }
+
+        // Singleflight per shared daemon socket: deduplicate concurrent `/internal/v1/accounts`
+        // refreshes so bursts (>=20 RPM) issue only 1 UDS round-trip instead of N stampedes.
+        let waiter = {
+            use dashmap::mapref::entry::Entry;
+            match self.shared_account_gen_inflight.entry(sock_key.clone()) {
+                Entry::Occupied(occ) => Some(Arc::clone(occ.get())),
+                Entry::Vacant(vac) => {
+                    vac.insert(Arc::new(tokio::sync::Notify::new()));
+                    None
+                }
+            }
+        };
+        if let Some(notify) = waiter {
+            let wait_timeout = self.connect_timeout.min(Duration::from_secs(5));
+            let _ = tokio::time::timeout(wait_timeout, notify.notified()).await;
+            if let Some(entry) = self.shared_account_gens.get(&cache_key) {
+                let (env_gen, binding_gen, fetched_at) = *entry.value();
+                if Instant::now().duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL
+                    && env_gen >= 1
+                {
+                    return Some((env_gen, binding_gen));
+                }
+            }
+            return None;
+        }
+
+        struct SingleflightGuard<'a> {
+            map: &'a DashMap<PathBuf, Arc<tokio::sync::Notify>>,
+            key: PathBuf,
+        }
+        impl Drop for SingleflightGuard<'_> {
+            fn drop(&mut self) {
+                if let Some((_, notify)) = self.map.remove(&self.key) {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let _sf_guard = SingleflightGuard {
+            map: &self.shared_account_gen_inflight,
+            key: sock_key,
+        };
+
+        // Re-check cache after winning singleflight slot in case a prior leader just updated it.
+        if !force_refresh {
+            if let Some(entry) = self.shared_account_gens.get(&cache_key) {
+                let (env_gen, binding_gen, fetched_at) = *entry.value();
+                if Instant::now().duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL
+                    && env_gen >= 1
+                {
                     return Some((env_gen, binding_gen));
                 }
             }
@@ -1231,52 +1356,171 @@ impl CodexUdsClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
-        // Optional HTTP mock bridge (e.g. `cli-replay serve` capturing raw Codex `/v1/responses` JSON).
+        self.dispatch_responses_with_cancel(
+            vm,
+            envelope,
+            use_packed,
+            first_byte_timeout,
+            stream_idle_timeout,
+            None,
+        )
+        .await
+    }
+
+    /// Graceful turn interrupt (`POST /internal/v1/interrupt`) on `kin-codex-kernel` UDS /
+    /// cluster-direct so the upstream WS turn stops generating and still delivers its terminal
+    /// frame and real usage before closing.
+    pub async fn interrupt_request(
+        &self,
+        vm: &VmRuntimeRecord,
+        request_id: &str,
+        response_id: &str,
+        timeout: Duration,
+    ) -> CodexInterruptOutcome {
+        let req_id = request_id.trim();
+        let resp_id = response_id.trim();
+        if req_id.is_empty() || resp_id.is_empty() || resp_id.len() > 256 {
+            return CodexInterruptOutcome::Failed;
+        }
+        let target = self.resolve_codex_target(vm);
+        let payload = match serde_json::to_vec(&serde_json::json!({
+            "request_id": req_id,
+            "response_id": resp_id,
+        })) {
+            Ok(b) => Bytes::from(b),
+            Err(_) => return CodexInterruptOutcome::Failed,
+        };
+        let rpc_timeout = if timeout.is_zero() {
+            Duration::from_secs(3)
+        } else {
+            timeout.min(Duration::from_secs(3))
+        };
+        let Ok(mut resp) = self
+            .send_uds_post_bytes_resolved(
+                vm,
+                &target,
+                CODEX_KERNEL_INTERRUPT_PATH,
+                payload,
+                rpc_timeout,
+                rpc_timeout,
+            )
+            .await
+        else {
+            return CodexInterruptOutcome::Failed;
+        };
+        let status = resp.status;
+        if status != StatusCode::NO_CONTENT {
+            let _ = resp.body.collect_bounded(4096).await;
+        }
+        match status {
+            s if s.is_success() => CodexInterruptOutcome::Accepted,
+            StatusCode::CONFLICT => CodexInterruptOutcome::Conflict,
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => CodexInterruptOutcome::Unsupported,
+            _ => CodexInterruptOutcome::Failed,
+        }
+    }
+
+    /// Best-effort hard cancel (`POST /internal/v1/cancel`) on `kin-codex-kernel` UDS /
+    /// cluster-direct when a graceful interrupt times out or cannot be delivered.
+    pub async fn cancel_request(&self, vm: &VmRuntimeRecord, request_id: &str) {
+        let req_id = request_id.trim();
+        if req_id.is_empty() {
+            return;
+        }
+        let target = self.resolve_codex_target(vm);
+        let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+            "request_id": req_id,
+        })) else {
+            return;
+        };
+        let timeout = Duration::from_secs(1);
+        if let Ok(mut resp) = self
+            .send_uds_post_bytes_resolved(
+                vm,
+                &target,
+                CODEX_KERNEL_CANCEL_PATH,
+                Bytes::from(payload),
+                timeout,
+                timeout,
+            )
+            .await
+        {
+            let _ = resp.body.collect_bounded(4096).await;
+        }
+    }
+
+    pub async fn dispatch_responses_with_cancel(
+        &self,
+        vm: &VmRuntimeRecord,
+        envelope: &CodexKernelEnvelope,
+        use_packed: bool,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        cancel: Option<crate::codex_ws::CancelToken>,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        self.dispatch_responses_in_place(
+            vm,
+            &mut envelope.clone(),
+            use_packed,
+            first_byte_timeout,
+            stream_idle_timeout,
+            cancel,
+        )
+        .await
+    }
+
+    /// Keep the final slot identity visible to the caller's outbound debug capture.
+    pub(crate) async fn dispatch_responses_in_place(
+        &self,
+        vm: &VmRuntimeRecord,
+        prepared_envelope: &mut CodexKernelEnvelope,
+        use_packed: bool,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        cancel: Option<crate::codex_ws::CancelToken>,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        let account_ref = prepared_envelope
+            .account
+            .as_ref()
+            .map(|a| a.account_ref.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| vm.vm_id.trim())
+            .to_owned();
+        // Resolve once for this attempt, before either direct HTTP/WS or kernel dispatch.
+        if let Some(identity) = resolve_codex_slot_identity(&self.project_root, &account_ref) {
+            inject_codex_identity_options(prepared_envelope, &identity);
+        }
+
+        // Optional direct/mock WS+HTTP bridge (e.g. `cli-replay serve` or direct Codex endpoint):
+        // uses WS-first with 800ms fast-path budget, pre-send HTTP SSE fallback, 5m cooldown, and
+        // `CancelToken` propagation.
         if let Some(mock_base) = self.resolve_http_mock_url(vm) {
-            let body_bytes = Bytes::from(
-                serde_json::to_vec(&envelope.body)
-                    .map_err(|e| GatewayError::Upstream(format!("serialize codex body: {e}")))?,
-            );
-            let mut hdrs = HeaderMap::new();
-            for (k, v) in &envelope.headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                ) {
-                    hdrs.insert(hn, hv);
-                }
+            if vm.dataplane.eq_ignore_ascii_case("http_mock")
+                && prepared_envelope
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.upstream_transport.as_deref())
+                    .is_none_or(|t| t.eq_ignore_ascii_case("prefer_websocket"))
+            {
+                prepared_envelope
+                    .options
+                    .get_or_insert_with(Default::default)
+                    .upstream_transport = Some("http".to_owned());
             }
-            let ep = ApiEndpointRecord {
-                id: vm.vm_id.clone(),
-                node_key: vm.node_key.clone(),
-                base_url: mock_base,
-                api_key: String::new(),
-                protocol: "openai_responses".into(),
-                proxy_url: None,
-                headers: BTreeMap::new(),
-                body_policy: None,
-                model_map: BTreeMap::new(),
-                enabled: true,
-                ..Default::default()
-            };
-            let resp = self
-                .http_bridge
-                .dispatch_typed_http(
-                    &ep,
-                    "/v1/responses",
-                    envelope.body.model.clone(),
-                    body_bytes,
-                    hdrs,
-                    UpstreamTlsMode::Default,
+            return self
+                .direct_ws_http
+                .dispatch_responses_envelope(
+                    &mock_base,
+                    None,
+                    vm.account_id.as_deref(),
+                    prepared_envelope,
                     first_byte_timeout,
                     stream_idle_timeout,
+                    cancel,
                 )
-                .await?;
-            return Ok(CodexUpstreamResponse {
-                status: resp.status,
-                headers: resp.headers,
-                body: CodexBodyStream::Http(resp.body),
-            });
+                .await;
         }
 
         let path = if use_packed {
@@ -1285,16 +1529,9 @@ impl CodexUdsClient {
             CODEX_KERNEL_RESPONSES_PATH
         };
         let target = self.resolve_codex_target(vm);
-        let account_ref = envelope
-            .account
-            .as_ref()
-            .map(|a| a.account_ref.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| vm.vm_id.trim())
-            .to_owned();
 
         let (payload_bytes, sent_gen) =
-            if target.is_shared && envelope.account.is_none() && !account_ref.is_empty() {
+            if target.is_shared && prepared_envelope.account.is_none() && !account_ref.is_empty() {
                 let env_gen = self
                     .resolve_shared_account_generation(
                         &target.socket_path,
@@ -1304,18 +1541,19 @@ impl CodexUdsClient {
                     )
                     .await
                     .unwrap_or(1);
-                let mut patched = envelope.clone();
+                let mut patched = prepared_envelope.clone();
                 patched.account = Some(CodexKernelAccount {
                     account_ref: account_ref.clone(),
                     env_generation: env_gen,
+                    binding_generation: None,
                 });
                 let bytes = Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
                     GatewayError::Upstream(format!("serialize codex envelope: {e}"))
                 })?);
                 (bytes, Some(env_gen))
             } else {
-                let env_gen = envelope.account.as_ref().map(|a| a.env_generation);
-                let bytes = Bytes::from(serde_json::to_vec(envelope).map_err(|e| {
+                let env_gen = prepared_envelope.account.as_ref().map(|a| a.env_generation);
+                let bytes = Bytes::from(serde_json::to_vec(prepared_envelope).map_err(|e| {
                     GatewayError::Upstream(format!("serialize codex envelope: {e}"))
                 })?);
                 (bytes, env_gen)
@@ -1356,10 +1594,11 @@ impl CodexUdsClient {
                     .await
                 {
                     if next_gen >= 1 && Some(next_gen) != sent_gen {
-                        let mut patched = envelope.clone();
+                        let mut patched = prepared_envelope.clone();
                         patched.account = Some(CodexKernelAccount {
                             account_ref,
                             env_generation: next_gen,
+                            binding_generation: None,
                         });
                         let retry_bytes =
                             Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
@@ -1417,10 +1656,11 @@ impl CodexUdsClient {
                     .await
                 {
                     if next_gen >= 1 {
-                        let mut patched = envelope.clone();
+                        let mut patched = prepared_envelope.clone();
                         patched.account = Some(CodexKernelAccount {
                             account_ref: account_ref.clone(),
                             env_generation: next_gen,
+                            binding_generation: None,
                         });
                         let retry_bytes =
                             Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
@@ -1525,7 +1765,9 @@ impl CodexUdsClient {
             );
         }
         if let Some(b) = body {
-            env_obj.insert("body".to_owned(), b.clone());
+            let mut payload = b.clone();
+            gateway_platform::codex_oauth::strip_codex_account_op_identity(&mut payload);
+            env_obj.insert("body".to_owned(), payload);
         }
         if !headers.is_empty() {
             env_obj.insert(
@@ -2858,1525 +3100,4 @@ impl CodexUdsClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cluster_direct::ClusterDirectLinkConfig;
-    use crate::cluster_direct::tests::{build_mock_gate_acceptor, make_mock_gate_tls_identity};
-    use compact_str::CompactString;
-    use gateway_platform::codex_oauth::{
-        CodexKernelAccount, CodexKernelSession, CodexOAuthPayload,
-    };
-    use gateway_store::{RoutingSnapshot, StoreError};
-    use http::Response;
-    use hyper::server::conn::http1 as srv_http1;
-    use hyper::service::service_fn;
-    use std::convert::Infallible;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, UnixListener};
-
-    struct DummyFleet;
-    impl FleetSnapshotStore for DummyFleet {
-        fn routing(&self) -> Arc<RoutingSnapshot> {
-            Arc::new(RoutingSnapshot::default())
-        }
-        fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-            None
-        }
-        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-            vec![]
-        }
-        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
-            None
-        }
-        fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
-            Ok(Arc::from("codex-slot-tok"))
-        }
-    }
-
-    fn sample_codex_envelope() -> CodexKernelEnvelope {
-        CodexKernelEnvelope {
-            body: CodexOAuthPayload {
-                model: "gpt-5.3-codex".to_owned(),
-                instructions: None,
-                input: vec![
-                    serde_json::json!({"role":"user","content":[{"type":"input_text","text":"hi"}]}),
-                ],
-                tools: vec![],
-                tool_choice: None,
-                parallel_tool_calls: None,
-                reasoning: None,
-                text: None,
-                service_tier: None,
-                prompt_cache_key: None,
-                include: vec![],
-                store: false,
-                stream: true,
-            },
-            headers: BTreeMap::new(),
-            stream: true,
-            session: CodexKernelSession::default(),
-            account: Some(CodexKernelAccount {
-                account_ref: "acct-1".to_owned(),
-                env_generation: 1,
-            }),
-            options: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn codex_uds_routes_remote_slot_via_tls13_gate_and_local_slot_via_uds() {
-        let (cert, key, pin) = make_mock_gate_tls_identity(8001);
-        let acceptor = build_mock_gate_acceptor(cert, key);
-        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gate_addr = tcp_listener.local_addr().unwrap();
-        let gate_hits = Arc::new(AtomicUsize::new(0));
-        let uds_hits = Arc::new(AtomicUsize::new(0));
-
-        let gate_tok = "c".repeat(64);
-        let srv_gate_tok = gate_tok.clone();
-        let srv_gate_hits = Arc::clone(&gate_hits);
-        let gate_task = tokio::spawn(async move {
-            while let Ok((tcp, _)) = tcp_listener.accept().await {
-                let acc = acceptor.clone();
-                let tok = srv_gate_tok.clone();
-                let hits = Arc::clone(&srv_gate_hits);
-                tokio::spawn(async move {
-                    let Ok(mut tls) = acc.accept(tcp).await else {
-                        return;
-                    };
-                    let mut line = Vec::new();
-                    let mut b = [0u8; 1];
-                    while tls.read(&mut b).await.unwrap_or(0) == 1 {
-                        line.push(b[0]);
-                        if b[0] == b'\n' {
-                            break;
-                        }
-                    }
-                    let parts: Vec<&str> = std::str::from_utf8(&line)
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .collect();
-                    if parts.len() != 4 || parts[0] != "KSG1" || parts[1] != tok {
-                        let _ = tls.write_all(b"ERR auth\n").await;
-                        return;
-                    }
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    let _ = tls.write_all(b"OK\n").await;
-                    let _ = tls.flush().await;
-                    let svc = service_fn(|_req: Request<Incoming>| async move {
-                        Ok::<_, Infallible>(
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header("x-codex-via", "gate")
-                                .body(Full::new(Bytes::from_static(
-                                    b"event: response.completed\ndata: {}\n\n",
-                                )))
-                                .unwrap(),
-                        )
-                    });
-                    let _ = srv_http1::Builder::new()
-                        .serve_connection(TokioIo::new(tls), svc)
-                        .await;
-                });
-            }
-        });
-
-        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
-        let mut local_sock = std::env::temp_dir().join(format!("cu-{short_id}.s"));
-        if local_sock.as_os_str().len() >= 100 {
-            local_sock = PathBuf::from("/tmp").join(format!("cu-{short_id}.s"));
-        }
-        let _ = std::fs::remove_file(&local_sock);
-        let uds_listener = UnixListener::bind(&local_sock).unwrap();
-        let srv_uds_hits = Arc::clone(&uds_hits);
-        let uds_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = uds_listener.accept().await {
-                let hits = Arc::clone(&srv_uds_hits);
-                tokio::spawn(async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    let svc = service_fn(|_req: Request<Incoming>| async move {
-                        Ok::<_, Infallible>(
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header("x-codex-via", "uds")
-                                .body(Full::new(Bytes::from_static(
-                                    b"event: response.completed\ndata: {}\n\n",
-                                )))
-                                .unwrap(),
-                        )
-                    });
-                    let _ = srv_http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-
-        let dialer = Arc::new(ClusterDirectDialer::new());
-        dialer.upsert_link(ClusterDirectLinkConfig {
-            node_id: CompactString::const_new("node-codex-1"),
-            address: gate_addr.ip().to_string(),
-            port: gate_addr.port(),
-            token: gate_tok,
-            cert_sha256: pin,
-        });
-        dialer.register_vm_node("codex-remote-1", "node-codex-1");
-
-        let client = CodexUdsClient::new(
-            std::env::temp_dir(),
-            Arc::new(DummyFleet),
-            Arc::new(ApiDirectClient::default()),
-        )
-        .with_direct_dialer(dialer);
-
-        let env = sample_codex_envelope();
-
-        // Remote slot -> TLS 1.3 direct gate
-        let remote_vm = VmRuntimeRecord {
-            vm_id: CompactString::const_new("codex-remote-1"),
-            node_key: CompactString::const_new("codex_vm:codex-remote-1"),
-            kernel_socket: Some(local_sock.clone()),
-            ..Default::default()
-        };
-        let mut resp_remote = client
-            .dispatch_responses(
-                &remote_vm,
-                &env,
-                false,
-                Duration::from_secs(3),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp_remote.headers.get("x-codex-via").unwrap(), "gate");
-        let _ = resp_remote.body.collect_bounded(4096).await.unwrap();
-        assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(uds_hits.load(Ordering::SeqCst), 0);
-
-        // Local slot (no `node_id`) -> local UnixStream
-        let local_vm = VmRuntimeRecord {
-            vm_id: CompactString::const_new("codex-local-1"),
-            node_key: CompactString::const_new("codex_vm:codex-local-1"),
-            kernel_socket: Some(local_sock.clone()),
-            ..Default::default()
-        };
-        let mut resp_local = client
-            .dispatch_responses(
-                &local_vm,
-                &env,
-                false,
-                Duration::from_secs(3),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp_local.headers.get("x-codex-via").unwrap(), "uds");
-        let _ = resp_local.body.collect_bounded(4096).await.unwrap();
-        assert_eq!(uds_hits.load(Ordering::SeqCst), 1);
-
-        gate_task.abort();
-        uds_task.abort();
-        let _ = std::fs::remove_file(&local_sock);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn checkout_or_dial_drops_dashmap_guard_before_awaiting_sender_ready() {
-        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
-        let mut sock_path = std::env::temp_dir().join(format!("cl-{short_id}.s"));
-        if sock_path.as_os_str().len() >= 100 {
-            sock_path = PathBuf::from("/tmp").join(format!("cl-{short_id}.s"));
-        }
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        let (body_release_tx, body_release_rx) = tokio::sync::oneshot::channel::<()>();
-        let srv_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let rx_slot = std::sync::Mutex::new(Some(body_release_rx));
-            let svc = service_fn(move |_req: Request<Incoming>| {
-                let maybe_rx = rx_slot.lock().unwrap().take();
-                async move {
-                    let stream = futures_util::stream::once(async move {
-                        if let Some(rx) = maybe_rx {
-                            let _ = rx.await;
-                        }
-                        Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(
-                            b"event: response.completed\ndata: {}\n\n",
-                        )))
-                    });
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .body(http_body_util::StreamBody::new(stream))
-                            .unwrap(),
-                    )
-                }
-            });
-            let _ = srv_http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), svc)
-                .await;
-        });
-
-        let client = Arc::new(CodexUdsClient::new(
-            std::env::temp_dir(),
-            Arc::new(DummyFleet),
-            Arc::new(ApiDirectClient::default()),
-        ));
-
-        let raw_stream = UnixStream::connect(&sock_path).await.unwrap();
-        let (mut sender, conn) = http1::Builder::new()
-            .handshake(TokioIo::new(raw_stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let first_req = Request::builder()
-            .method(Method::POST)
-            .uri("/internal/v1/codex/responses")
-            .header(HOST, "localhost")
-            .header(CONTENT_LENGTH, "2")
-            .body(Full::new(Bytes::from_static(b"{}")))
-            .unwrap();
-        let first_resp = sender.send_request(first_req).await.unwrap();
-        // Put the in-flight HTTP/1.1 sender into the pool so `checkout_or_dial` suspends on `ready().await`.
-        client.return_sender(&sock_path, sender);
-
-        let client_checkout = Arc::clone(&client);
-        let sock_checkout = sock_path.clone();
-        let checkout_fut = async move {
-            let mut checked_out = client_checkout
-                .checkout_or_dial(&sock_checkout)
-                .await
-                .unwrap();
-            assert!(checked_out.ready().await.is_ok());
-        };
-
-        let client_contend = Arc::clone(&client);
-        let sock_contend = sock_path.clone();
-        let contend_fut = async move {
-            tokio::task::yield_now().await;
-            // Must not deadlock on DashMap shard lock while `checkout_or_dial` awaits `sender.ready()`.
-            assert!(client_contend.pool.get_mut(&sock_contend).is_some());
-            let _ = body_release_tx.send(());
-            let _ = first_resp.into_body().collect().await.unwrap();
-        };
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(checkout_fut, contend_fut);
-        })
-        .await
-        .expect("pool access deadlocked while checkout_or_dial awaited sender.ready()");
-
-        srv_task.abort();
-        let _ = std::fs::remove_file(&sock_path);
-    }
-
-    #[tokio::test]
-    async fn codex_uds_discovers_shared_abi2_daemon_and_injects_account_generation() {
-        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
-        let project_root = PathBuf::from("/tmp").join(format!("cxsh-{short_id}"));
-        let run_dir = project_root.join("vms").join("run");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        let shared_sock = run_dir.join("codex-shared-kernel.sock");
-        let _ = std::fs::remove_file(&shared_sock);
-        let shared_token = "shared-secret-tok-1234";
-        std::fs::write(
-            run_dir.join("codex-shared-kernel.json"),
-            serde_json::json!({
-                "socket_path": shared_sock.to_string_lossy(),
-                "internal_token": shared_token,
-                "max_accounts": 1024
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let accounts_hits = Arc::new(AtomicUsize::new(0));
-        let post_hits = Arc::new(AtomicUsize::new(0));
-        let listener = UnixListener::bind(&shared_sock).unwrap();
-        let srv_accounts_hits = Arc::clone(&accounts_hits);
-        let srv_post_hits = Arc::clone(&post_hits);
-        let srv_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let acc_hits = Arc::clone(&srv_accounts_hits);
-                let p_hits = Arc::clone(&srv_post_hits);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let acc_hits = Arc::clone(&acc_hits);
-                        let p_hits = Arc::clone(&p_hits);
-                        async move {
-                            let tok = req
-                                .headers()
-                                .get("x-kin-internal-token")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("");
-                            if tok != shared_token {
-                                return Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::UNAUTHORIZED)
-                                        .body(Full::new(Bytes::from_static(b"unauthorized")))
-                                        .unwrap(),
-                                );
-                            }
-                            if req.method() == Method::GET
-                                && req.uri().path() == "/internal/v1/accounts"
-                            {
-                                acc_hits.fetch_add(1, Ordering::SeqCst);
-                                let body = serde_json::json!({
-                                    "registry_state": "ready",
-                                    "accounts": [
-                                        {"ref": "vm-codex-01", "env_generation": 3, "state": "ready"}
-                                    ]
-                                })
-                                .to_string();
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(body)))
-                                    .unwrap());
-                            }
-                            p_hits.fetch_add(1, Ordering::SeqCst);
-                            let raw = req.into_body().collect().await.unwrap().to_bytes();
-                            let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                            let acct_ref = parsed["account"]["ref"].as_str().unwrap_or("");
-                            let env_gen = parsed["account"]["env_generation"].as_u64().unwrap_or(0);
-                            assert_eq!(acct_ref, "vm-codex-01");
-                            assert_eq!(env_gen, 3);
-                            Ok(Response::builder()
-                                .status(StatusCode::OK)
-                                .header("x-codex-via", "shared-abi2")
-                                .body(Full::new(Bytes::from_static(
-                                    b"event: response.completed\ndata: {}\n\n",
-                                )))
-                                .unwrap())
-                        }
-                    });
-                    let _ = srv_http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-
-        struct EmptyTokenFleet;
-        impl FleetSnapshotStore for EmptyTokenFleet {
-            fn routing(&self) -> Arc<RoutingSnapshot> {
-                Arc::new(RoutingSnapshot::default())
-            }
-            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-                None
-            }
-            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-                vec![]
-            }
-            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
-                None
-            }
-            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
-                std::fs::read_to_string(path)
-                    .map(Arc::from)
-                    .map_err(|e| StoreError::NotFound(e.to_string()))
-            }
-        }
-
-        let client = CodexUdsClient::new(
-            project_root.clone(),
-            Arc::new(EmptyTokenFleet),
-            Arc::new(ApiDirectClient::default()),
-        );
-        // Simulate real production state: `vm.kernel_socket` points to nonexistent per-slot path,
-        // and `envelope.account` is `None`.
-        let vm = VmRuntimeRecord {
-            vm_id: CompactString::const_new("vm-codex-01"),
-            node_key: CompactString::const_new("codex_vm:vm-codex-01"),
-            kernel_socket: Some(project_root.join("vms/vm-codex-01/run/kernel.sock")),
-            ..Default::default()
-        };
-        let mut env = sample_codex_envelope();
-        env.account = None;
-
-        let mut resp1 = client
-            .dispatch_responses(
-                &vm,
-                &env,
-                false,
-                Duration::from_secs(3),
-                Duration::from_secs(3),
-            )
-            .await
-            .expect("first shared dispatch should succeed");
-        assert_eq!(resp1.status, StatusCode::OK);
-        assert_eq!(resp1.headers.get("x-codex-via").unwrap(), "shared-abi2");
-        let _ = resp1.body.collect_bounded(4096).await.unwrap();
-
-        // Second call reuses cached generation (GET /internal/v1/accounts still called once).
-        let mut resp2 = client
-            .dispatch_responses(
-                &vm,
-                &env,
-                false,
-                Duration::from_secs(3),
-                Duration::from_secs(3),
-            )
-            .await
-            .expect("second shared dispatch should succeed");
-        assert_eq!(resp2.status, StatusCode::OK);
-        let _ = resp2.body.collect_bounded(4096).await.unwrap();
-        assert_eq!(accounts_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(post_hits.load(Ordering::SeqCst), 2);
-
-        srv_task.abort();
-        let _ = std::fs::remove_dir_all(&project_root);
-    }
-
-    #[tokio::test]
-    async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_zero() {
-        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
-        let project_root = PathBuf::from("/tmp").join(format!("cx409-{short_id}"));
-        let run_dir = project_root.join("vms").join("run");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        let shared_sock = run_dir.join("codex-shared-kernel.sock");
-        let _ = std::fs::remove_file(&shared_sock);
-        std::fs::write(run_dir.join("codex-shared-kernel.token"), "tok-409\n").unwrap();
-
-        let live_gen = Arc::new(AtomicUsize::new(1));
-        let post_attempts = Arc::new(AtomicUsize::new(0));
-        let listener = UnixListener::bind(&shared_sock).unwrap();
-        let srv_gen = Arc::clone(&live_gen);
-        let srv_posts = Arc::clone(&post_attempts);
-        let srv_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let lg = Arc::clone(&srv_gen);
-                let pa = Arc::clone(&srv_posts);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let lg = Arc::clone(&lg);
-                        let pa = Arc::clone(&pa);
-                        async move {
-                            if req.method() == Method::GET
-                                && req.uri().path() == "/internal/v1/accounts"
-                            {
-                                let g = lg.load(Ordering::SeqCst);
-                                let body = serde_json::json!({
-                                    "accounts": [{"ref": "vm-01", "env_generation": g}]
-                                })
-                                .to_string();
-                                return Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .body(Full::new(Bytes::from(body)))
-                                        .unwrap(),
-                                );
-                            }
-                            let attempt = pa.fetch_add(1, Ordering::SeqCst) + 1;
-                            let raw = req.into_body().collect().await.unwrap().to_bytes();
-                            let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                            let got_gen = parsed["account"]["env_generation"].as_u64().unwrap_or(0);
-                            if attempt == 1 {
-                                assert_eq!(got_gen, 1);
-                                // Bump generation on the daemon and return safe 409 (x-kin-upstream-sent: 0).
-                                lg.store(2, Ordering::SeqCst);
-                                return Ok(Response::builder()
-                                    .status(StatusCode::CONFLICT)
-                                    .header("x-kin-upstream-sent", "0")
-                                    .body(Full::new(Bytes::from_static(
-                                        br#"{"error":{"code":"account_generation_mismatch"}}"#,
-                                    )))
-                                    .unwrap());
-                            }
-                            if attempt == 2 {
-                                assert_eq!(got_gen, 2);
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(b"ok-after-refresh")))
-                                    .unwrap());
-                            }
-                            // Attempt 3: unsafe 409 (x-kin-upstream-sent: 1) -> must NOT retry!
-                            lg.store(3, Ordering::SeqCst);
-                            Ok(Response::builder()
-                                .status(StatusCode::CONFLICT)
-                                .header("x-kin-upstream-sent", "1")
-                                .body(Full::new(Bytes::from_static(
-                                    br#"{"error":{"code":"account_generation_mismatch"}}"#,
-                                )))
-                                .unwrap())
-                        }
-                    });
-                    let _ = srv_http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-
-        struct FsFleet;
-        impl FleetSnapshotStore for FsFleet {
-            fn routing(&self) -> Arc<RoutingSnapshot> {
-                Arc::new(RoutingSnapshot::default())
-            }
-            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-                None
-            }
-            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-                vec![]
-            }
-            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
-                None
-            }
-            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
-                std::fs::read_to_string(path)
-                    .map(Arc::from)
-                    .map_err(|e| StoreError::NotFound(e.to_string()))
-            }
-        }
-
-        let client = CodexUdsClient::new(
-            project_root.clone(),
-            Arc::new(FsFleet),
-            Arc::new(ApiDirectClient::default()),
-        );
-        let vm = VmRuntimeRecord {
-            vm_id: CompactString::const_new("vm-01"),
-            node_key: CompactString::const_new("codex_vm:vm-01"),
-            ..Default::default()
-        };
-        let mut env = sample_codex_envelope();
-        env.account = None;
-
-        // Safe 409 (upstream_sent=0) -> auto-refreshes gen 1->2 and succeeds!
-        let mut resp = client
-            .dispatch_responses(
-                &vm,
-                &env,
-                false,
-                Duration::from_secs(3),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status, StatusCode::OK);
-        assert_eq!(
-            resp.body.collect_bounded(1024).await.unwrap(),
-            Bytes::from_static(b"ok-after-refresh")
-        );
-        assert_eq!(post_attempts.load(Ordering::SeqCst), 2);
-
-        // Unsafe 409 (upstream_sent=1) -> strictly NO retry, returns 409 with preserved body!
-        let mut resp_unsafe = client
-            .dispatch_responses(
-                &vm,
-                &env,
-                false,
-                Duration::from_secs(3),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp_unsafe.status, StatusCode::CONFLICT);
-        assert_eq!(post_attempts.load(Ordering::SeqCst), 3);
-        let body_unsafe = resp_unsafe.body.collect_bounded(1024).await.unwrap();
-        assert!(
-            std::str::from_utf8(&body_unsafe)
-                .unwrap()
-                .contains("account_generation_mismatch")
-        );
-
-        srv_task.abort();
-        let _ = std::fs::remove_dir_all(&project_root);
-    }
-
-    #[tokio::test]
-    async fn shared_codex_unregistered_account_pre_send_404_recovers_or_triggers_transport_failover()
-     {
-        use http::Response;
-        use hyper::server::conn::http1 as srv_http1;
-        use hyper::service::service_fn;
-        use std::convert::Infallible;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let project_root =
-            std::env::temp_dir().join(format!("kin-codex-unreg-{}", uuid::Uuid::new_v4().simple()));
-        let run_dir = project_root.join("vms").join("run");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        let sock_path = run_dir.join("codex-shared-kernel.sock");
-        std::fs::write(
-            run_dir.join("codex-shared-kernel.json"),
-            r#"{"internal_token":"tok-shared-unreg"}"#,
-        )
-        .unwrap();
-
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
-        let stage = Arc::new(AtomicUsize::new(0));
-        let stage_srv = Arc::clone(&stage);
-
-        let srv_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let st = Arc::clone(&stage_srv);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let st = Arc::clone(&st);
-                        async move {
-                            if req.method() == Method::GET
-                                && req.uri().path() == "/internal/v1/accounts"
-                            {
-                                let cur = st.load(Ordering::SeqCst);
-                                // Stage 1: vm-transient has finished reconciling; vm-missing is still absent.
-                                let body = if cur >= 1 {
-                                    r#"{"accounts":[{"ref":"vm-transient","env_generation":3}]}"#
-                                } else {
-                                    r#"{"accounts":[]}"#
-                                };
-                                return Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .body(Full::new(Bytes::from_static(body.as_bytes())))
-                                        .unwrap(),
-                                );
-                            }
-                            let raw = req.into_body().collect().await.unwrap().to_bytes();
-                            let val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                            let acct = val["account"]["ref"].as_str().unwrap_or("");
-                            let env_gen = val["account"]["env_generation"].as_u64().unwrap_or(0);
-                            if acct == "vm-transient" {
-                                let cur = st.fetch_add(1, Ordering::SeqCst);
-                                if cur == 0 {
-                                    return Ok(Response::builder()
-                                        .status(StatusCode::NOT_FOUND)
-                                        .header("x-kin-upstream-sent", "0")
-                                        .body(Full::new(Bytes::from_static(
-                                            br#"{"ok":false,"error":{"type":"not_found_error","code":"account_not_found","message":"account not registered"}}"#,
-                                        )))
-                                        .unwrap());
-                                }
-                                assert_eq!(env_gen, 3);
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(b"ok-after-reconcile")))
-                                    .unwrap());
-                            }
-                            if acct == "vm-missing" {
-                                return Ok(Response::builder()
-                                    .status(StatusCode::NOT_FOUND)
-                                    .header("x-kin-upstream-sent", "0")
-                                    .body(Full::new(Bytes::from_static(
-                                        br#"{"ok":false,"error":{"type":"not_found_error","code":"account_not_found","message":"account not registered"}}"#,
-                                    )))
-                                    .unwrap());
-                            }
-                            // Upstream-sent=1 404 (e.g. OpenAI model_not_found) -> must pass through verbatim!
-                            Ok(Response::builder()
-                                .status(StatusCode::NOT_FOUND)
-                                .header("x-kin-upstream-sent", "1")
-                                .body(Full::new(Bytes::from_static(
-                                    br#"{"error":{"code":"model_not_found","message":"upstream 404"}}"#,
-                                )))
-                                .unwrap())
-                        }
-                    });
-                    let _ = srv_http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-
-        struct SimpleFleet;
-        impl FleetSnapshotStore for SimpleFleet {
-            fn routing(&self) -> Arc<RoutingSnapshot> {
-                Arc::new(RoutingSnapshot::default())
-            }
-            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-                None
-            }
-            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-                vec![]
-            }
-            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
-                None
-            }
-            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
-                std::fs::read_to_string(path)
-                    .map(Arc::from)
-                    .map_err(|e| StoreError::NotFound(e.to_string()))
-            }
-        }
-
-        let client = CodexUdsClient::new(
-            project_root.clone(),
-            Arc::new(SimpleFleet),
-            Arc::new(ApiDirectClient::default()),
-        );
-        let mut env = sample_codex_envelope();
-        env.account = None;
-
-        // 1) Transient startup reconcile race recovers transparently on single re-probe.
-        let vm_transient = VmRuntimeRecord {
-            vm_id: CompactString::const_new("vm-transient"),
-            node_key: CompactString::const_new("codex_vm:vm-transient"),
-            ..Default::default()
-        };
-        let mut resp_ok = client
-            .dispatch_responses(
-                &vm_transient,
-                &env,
-                false,
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .expect("transient unregistered account should recover after reconcile");
-        assert_eq!(resp_ok.status, StatusCode::OK);
-        assert_eq!(
-            resp_ok.body.collect_bounded(1024).await.unwrap(),
-            Bytes::from_static(b"ok-after-reconcile")
-        );
-
-        // 2) Persistently unregistered account surfaces UpstreamTransportKind::Connect for slot failover.
-        let vm_missing = VmRuntimeRecord {
-            vm_id: CompactString::const_new("vm-missing"),
-            node_key: CompactString::const_new("codex_vm:vm-missing"),
-            ..Default::default()
-        };
-        let err = client
-            .dispatch_responses(
-                &vm_missing,
-                &env,
-                false,
-                Duration::from_millis(200),
-                Duration::from_secs(1),
-            )
-            .await
-            .err()
-            .expect("unregistered account must surface pre-send transport error for failover");
-        assert!(
-            matches!(
-                err,
-                GatewayError::Upstream(ref msg) if msg.contains("not registered yet")
-            ),
-            "expected GatewayError::Upstream(not registered yet), got: {err:?}"
-        );
-
-        // 3) Upstream 404 (`x-kin-upstream-sent: 1`) is preserved verbatim without retry or transport conversion.
-        let vm_upstream_404 = VmRuntimeRecord {
-            vm_id: CompactString::const_new("vm-upstream-404"),
-            node_key: CompactString::const_new("codex_vm:vm-upstream-404"),
-            ..Default::default()
-        };
-        let mut resp_404 = client
-            .dispatch_responses(
-                &vm_upstream_404,
-                &env,
-                false,
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .expect("upstream 404 must pass through");
-        assert_eq!(resp_404.status, StatusCode::NOT_FOUND);
-        let body_404 = resp_404.body.collect_bounded(1024).await.unwrap();
-        assert!(
-            std::str::from_utf8(&body_404)
-                .unwrap()
-                .contains("model_not_found")
-        );
-
-        srv_task.abort();
-        let _ = std::fs::remove_dir_all(&project_root);
-    }
-
-    #[tokio::test]
-    async fn codex_uds_file_upload_abi1_abi2_capability_gate_and_409_retry() {
-        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
-        let project_root = PathBuf::from("/tmp").join(format!("cxfile-{short_id}"));
-        let run_dir = project_root.join("vms").join("run");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        let shared_sock = run_dir.join("codex-shared-kernel.sock");
-        let _ = std::fs::remove_file(&shared_sock);
-        std::fs::write(run_dir.join("codex-shared-kernel.token"), "tok-files\n").unwrap();
-
-        let advertise_files = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let live_gen = Arc::new(AtomicUsize::new(1));
-        let upload_hits = Arc::new(AtomicUsize::new(0));
-        let listener = UnixListener::bind(&shared_sock).unwrap();
-
-        let srv_adv = Arc::clone(&advertise_files);
-        let srv_gen = Arc::clone(&live_gen);
-        let srv_hits = Arc::clone(&upload_hits);
-        let srv_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let adv = Arc::clone(&srv_adv);
-                let lg = Arc::clone(&srv_gen);
-                let uh = Arc::clone(&srv_hits);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let adv = Arc::clone(&adv);
-                        let lg = Arc::clone(&lg);
-                        let uh = Arc::clone(&uh);
-                        async move {
-                            let path = req.uri().path().to_owned();
-                            if req.method() == Method::GET && path == "/internal/v1/describe" {
-                                let caps = if adv.load(Ordering::SeqCst) {
-                                    serde_json::json!([
-                                        "responses",
-                                        "files_upload",
-                                        "realtime_calls"
-                                    ])
-                                } else {
-                                    serde_json::json!(["responses"])
-                                };
-                                let body = serde_json::json!({
-                                    "abi": 2,
-                                    "kernel": "kin-codex-kernel",
-                                    "capabilities": caps
-                                })
-                                .to_string();
-                                return Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header("content-type", "application/json")
-                                        .body(Full::new(Bytes::from(body)))
-                                        .unwrap(),
-                                );
-                            }
-                            if req.method() == Method::GET && path == "/internal/v1/accounts" {
-                                let g = lg.load(Ordering::SeqCst);
-                                let body = serde_json::json!({
-                                    "accounts": [{"ref": "vm-f1", "env_generation": g, "binding_generation": 42}]
-                                })
-                                .to_string();
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from(body)))
-                                    .unwrap());
-                            }
-                            assert_eq!(path, "/internal/v1/accounts/vm-f1/files");
-                            let hit = uh.fetch_add(1, Ordering::SeqCst) + 1;
-                            let ct = req
-                                .headers()
-                                .get("content-type")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_owned();
-                            if !ct.starts_with("application/json") {
-                                assert_eq!(
-                                    req.headers().get("x-kin-file-name").unwrap(),
-                                    "voice.wav"
-                                );
-                                assert_eq!(req.headers().get("x-kin-use-case").unwrap(), "codex");
-                                assert_eq!(
-                                    req.headers().get("x-kin-account-ref").unwrap(),
-                                    "vm-f1"
-                                );
-                                assert_eq!(
-                                    req.headers().get("x-kin-binding-generation").unwrap(),
-                                    "42"
-                                );
-                                let got_gen: usize = req
-                                    .headers()
-                                    .get("x-kin-env-generation")
-                                    .unwrap()
-                                    .to_str()
-                                    .unwrap()
-                                    .parse()
-                                    .unwrap();
-                                if hit == 1 {
-                                    assert_eq!(got_gen, 1);
-                                    lg.store(2, Ordering::SeqCst);
-                                    return Ok(Response::builder()
-                                        .status(StatusCode::CONFLICT)
-                                        .header("x-kin-upstream-sent", "0")
-                                        .body(Full::new(Bytes::from_static(
-                                            br#"{"error":{"code":"account_generation_mismatch"}}"#,
-                                        )))
-                                        .unwrap());
-                                }
-                                assert_eq!(got_gen, 2);
-                            } else {
-                                let raw = req.into_body().collect().await.unwrap().to_bytes();
-                                let val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                                assert_eq!(val["account"]["ref"], "vm-f1");
-                                assert_eq!(val["account"]["env_generation"], 2);
-                                assert_eq!(val["account"]["binding_generation"], 42);
-                            }
-                            Ok(Response::builder()
-                                .status(StatusCode::OK)
-                                .header("content-type", "application/json")
-                                .header("x-kin-upstream-sent", "1")
-                                .body(Full::new(Bytes::from_static(
-                                    br#"{"file_id":"file_uds_1","uri":"sediment://file_uds_1","download_url":"https://example.invalid/d","file_name":"voice.wav","file_size_bytes":4}"#,
-                                )))
-                                .unwrap())
-                        }
-                    });
-                    let _ = srv_http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-
-        struct FsFleet;
-        impl FleetSnapshotStore for FsFleet {
-            fn routing(&self) -> Arc<RoutingSnapshot> {
-                Arc::new(RoutingSnapshot::default())
-            }
-            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-                None
-            }
-            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-                vec![]
-            }
-            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
-                None
-            }
-            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
-                std::fs::read_to_string(path)
-                    .map(Arc::from)
-                    .map_err(|e| StoreError::NotFound(e.to_string()))
-            }
-        }
-
-        let client = CodexUdsClient::new(
-            project_root.clone(),
-            Arc::new(FsFleet),
-            Arc::new(ApiDirectClient::default()),
-        );
-        let vm = VmRuntimeRecord {
-            vm_id: CompactString::const_new("vm-f1"),
-            node_key: CompactString::const_new("codex_vm:vm-f1"),
-            ..Default::default()
-        };
-
-        // 1) Kernel missing `files_upload` capability -> explicit UnsupportedCapability, 0 upload hits!
-        let err = client
-            .dispatch_file_upload(
-                &vm,
-                CodexFileUploadRequest {
-                    account_ref: "vm-f1".to_owned(),
-                    env_generation: None,
-                    binding_generation: None,
-                    request_id: Some("req-cap".to_owned()),
-                    payload: CodexFileUploadPayload::Raw {
-                        bytes: Bytes::from_static(b"RIFF"),
-                        content_type: Some("audio/wav".to_owned()),
-                        file_name: "voice.wav".to_owned(),
-                        use_case: Some("codex".to_owned()),
-                    },
-                },
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .err()
-            .expect("must fail when files_upload capability is absent");
-        assert!(matches!(
-            err,
-            CodexKernelFeatureError::UnsupportedCapability {
-                capability: "files_upload",
-                ..
-            }
-        ));
-        assert_eq!(upload_hits.load(Ordering::SeqCst), 0);
-
-        // 2) Enable capability -> raw binary upload hits 409 generation mismatch (sent=0), refreshes 1->2, succeeds!
-        advertise_files.store(true, Ordering::SeqCst);
-        client.invalidate_capability_cache();
-        let mut out = client
-            .dispatch_file_upload(
-                &vm,
-                CodexFileUploadRequest {
-                    account_ref: "vm-f1".to_owned(),
-                    env_generation: None,
-                    binding_generation: None,
-                    request_id: Some("req-raw".to_owned()),
-                    payload: CodexFileUploadPayload::Raw {
-                        bytes: Bytes::from_static(b"RIFF"),
-                        content_type: Some("audio/wav".to_owned()),
-                        file_name: "voice.wav".to_owned(),
-                        use_case: Some("codex".to_owned()),
-                    },
-                },
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .expect("raw upload should succeed after safe 409 retry");
-        assert_eq!(out.response.status, StatusCode::OK);
-        assert_eq!(out.env_generation, 2);
-        assert_eq!(out.binding_generation, Some(42));
-        let raw_body = out.response.body.collect_bounded(4096).await.unwrap();
-        assert!(String::from_utf8_lossy(&raw_body).contains("file_uds_1"));
-        assert_eq!(upload_hits.load(Ordering::SeqCst), 2);
-
-        // 3) JSON payload upload also injects account + env_generation + binding_generation
-        let out_json = client
-            .dispatch_file_upload(
-                &vm,
-                CodexFileUploadRequest {
-                    account_ref: "vm-f1".to_owned(),
-                    env_generation: None,
-                    binding_generation: None,
-                    request_id: Some("req-json".to_owned()),
-                    payload: CodexFileUploadPayload::Json(serde_json::json!({
-                        "file_name": "voice.wav",
-                        "content_base64": "UklGRg=="
-                    })),
-                },
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .expect("json upload should succeed");
-        assert_eq!(out_json.response.status, StatusCode::OK);
-        assert_eq!(upload_hits.load(Ordering::SeqCst), 3);
-
-        // 4) ABI 1 single-account socket routes to `/internal/v1/codex/files`
-        let abi1_sock = project_root.join("abi1-codex.sock");
-        let _ = std::fs::remove_file(&abi1_sock);
-        let abi1_listener = UnixListener::bind(&abi1_sock).unwrap();
-        let abi1_hits = Arc::new(AtomicUsize::new(0));
-        let srv_abi1_hits = Arc::clone(&abi1_hits);
-        let abi1_srv = tokio::spawn(async move {
-            while let Ok((stream, _)) = abi1_listener.accept().await {
-                let h = Arc::clone(&srv_abi1_hits);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let h = Arc::clone(&h);
-                        async move {
-                            let path = req.uri().path().to_owned();
-                            if req.method() == Method::GET && path == "/internal/v1/describe" {
-                                return Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .body(Full::new(Bytes::from_static(
-                                            br#"{"abi":1,"capabilities":["responses","files_upload"]}"#,
-                                        )))
-                                        .unwrap(),
-                                );
-                            }
-                            assert_eq!(path, "/internal/v1/codex/files");
-                            assert_eq!(req.headers().get("x-kin-file-name").unwrap(), "single.wav");
-                            assert!(req.headers().get("x-kin-account-ref").is_none());
-                            h.fetch_add(1, Ordering::SeqCst);
-                            Ok(Response::builder()
-                                .status(StatusCode::OK)
-                                .header("x-kin-upstream-sent", "1")
-                                .body(Full::new(Bytes::from_static(
-                                    br#"{"file_id":"file_abi1","uri":"sediment://file_abi1","download_url":"https://example.invalid/1","file_name":"single.wav","file_size_bytes":4}"#,
-                                )))
-                                .unwrap())
-                        }
-                    });
-                    let _ = srv_http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-        let abi1_vm = VmRuntimeRecord {
-            vm_id: CompactString::const_new("vm-abi1"),
-            node_key: CompactString::const_new("codex_vm:vm-abi1"),
-            kernel_socket: Some(abi1_sock),
-            ..Default::default()
-        };
-        let out_abi1 = client
-            .dispatch_file_upload(
-                &abi1_vm,
-                CodexFileUploadRequest {
-                    account_ref: "vm-abi1".to_owned(),
-                    env_generation: None,
-                    binding_generation: None,
-                    request_id: Some("req-abi1".to_owned()),
-                    payload: CodexFileUploadPayload::Raw {
-                        bytes: Bytes::from_static(b"RIFF"),
-                        content_type: Some("audio/wav".to_owned()),
-                        file_name: "single.wav".to_owned(),
-                        use_case: None,
-                    },
-                },
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .expect("ABI 1 file upload should route to /internal/v1/codex/files");
-        assert_eq!(out_abi1.response.status, StatusCode::OK);
-        assert_eq!(abi1_hits.load(Ordering::SeqCst), 1);
-        abi1_srv.abort();
-
-        srv_task.abort();
-        let _ = std::fs::remove_dir_all(&project_root);
-    }
-
-    #[tokio::test]
-    async fn codex_uds_realtime_create_sideband_ws_and_hangup_with_capability_gate() {
-        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
-        let project_root = PathBuf::from("/tmp").join(format!("cxrt-{short_id}"));
-        let run_dir = project_root.join("vms").join("run");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        let shared_sock = run_dir.join("codex-shared-kernel.sock");
-        let _ = std::fs::remove_file(&shared_sock);
-        std::fs::write(run_dir.join("codex-shared-kernel.token"), "tok-rt\n").unwrap();
-
-        let advertise_rt = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let listener = UnixListener::bind(&shared_sock).unwrap();
-
-        let srv_adv = Arc::clone(&advertise_rt);
-        let srv_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let adv = Arc::clone(&srv_adv);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |mut req: Request<Incoming>| {
-                        let adv = Arc::clone(&adv);
-                        async move {
-                            let path = req.uri().path().to_owned();
-                            let query = req.uri().query().unwrap_or("").to_owned();
-                            if req.method() == Method::GET && path == "/internal/v1/describe" {
-                                let caps = if adv.load(Ordering::SeqCst) {
-                                    serde_json::json!(["responses", "realtime_calls"])
-                                } else {
-                                    serde_json::json!(["responses"])
-                                };
-                                let body = serde_json::json!({
-                                    "abi": 2,
-                                    "kernel": "kin-codex-kernel",
-                                    "capabilities": caps
-                                })
-                                .to_string();
-                                return Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .body(Full::new(Bytes::from(body)))
-                                        .unwrap(),
-                                );
-                            }
-                            if req.method() == Method::GET && path == "/internal/v1/accounts" {
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(
-                                        br#"{"accounts":[{"ref":"vm-r1","env_generation":5,"binding_generation":9}]}"#,
-                                    )))
-                                    .unwrap());
-                            }
-                            if req.method() == Method::POST
-                                && path == "/internal/v1/accounts/vm-r1/realtime/calls"
-                            {
-                                assert_eq!(query, "intent=quicksilver&architecture=avas");
-                                assert_eq!(
-                                    req.headers().get("x-kin-account-ref").unwrap(),
-                                    "vm-r1"
-                                );
-                                assert_eq!(req.headers().get("x-kin-env-generation").unwrap(), "5");
-                                assert_eq!(
-                                    req.headers().get("x-kin-binding-generation").unwrap(),
-                                    "9"
-                                );
-                                return Ok(Response::builder()
-                                    .status(StatusCode::CREATED)
-                                    .header("content-type", "application/sdp")
-                                    .header("location", "/v1/realtime/calls/rtc_uds_42")
-                                    .header("x-kin-realtime-call-id", "rtc_uds_42")
-                                    .header("x-kin-upstream-sent", "1")
-                                    .body(Full::new(Bytes::from_static(b"v=0\r\ns=answer\r\n")))
-                                    .unwrap());
-                            }
-                            if req.method() == Method::GET
-                                && path == "/internal/v1/codex/realtime/calls/rtc_uds_42/sideband"
-                            {
-                                assert_eq!(query, "style=realtime_calls");
-                                assert_eq!(
-                                    req.headers().get("x-kin-binding-generation").unwrap(),
-                                    "9"
-                                );
-                                let on_upg = hyper::upgrade::on(&mut req);
-                                tokio::spawn(async move {
-                                    if let Ok(upgraded) = on_upg.await {
-                                        let mut io = TokioIo::new(upgraded);
-                                        let mut buf = [0u8; 64];
-                                        if let Ok(n) = io.read(&mut buf).await {
-                                            let _ = io.write_all(&buf[..n]).await;
-                                            let _ = io.flush().await;
-                                        }
-                                    }
-                                });
-                                return Ok(Response::builder()
-                                    .status(StatusCode::SWITCHING_PROTOCOLS)
-                                    .header("upgrade", "websocket")
-                                    .header("connection", "Upgrade")
-                                    .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap());
-                            }
-                            if req.method() == Method::POST
-                                && path == "/internal/v1/codex/realtime/calls/rtc_uds_42/hangup"
-                            {
-                                assert_eq!(
-                                    req.headers().get("x-kin-account-ref").unwrap(),
-                                    "vm-r1"
-                                );
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                                    .unwrap());
-                            }
-                            Ok(Response::builder()
-                                .status(StatusCode::NOT_FOUND)
-                                .body(Full::new(Bytes::new()))
-                                .unwrap())
-                        }
-                    });
-                    let _ = srv_http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .with_upgrades()
-                        .await;
-                });
-            }
-        });
-
-        struct FsFleet;
-        impl FleetSnapshotStore for FsFleet {
-            fn routing(&self) -> Arc<RoutingSnapshot> {
-                Arc::new(RoutingSnapshot::default())
-            }
-            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-                None
-            }
-            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-                vec![]
-            }
-            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
-                None
-            }
-            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
-                std::fs::read_to_string(path)
-                    .map(Arc::from)
-                    .map_err(|e| StoreError::NotFound(e.to_string()))
-            }
-        }
-
-        let client = CodexUdsClient::new(
-            project_root.clone(),
-            Arc::new(FsFleet),
-            Arc::new(ApiDirectClient::default()),
-        );
-        let vm = VmRuntimeRecord {
-            vm_id: CompactString::const_new("vm-r1"),
-            node_key: CompactString::const_new("codex_vm:vm-r1"),
-            ..Default::default()
-        };
-
-        // 1) Missing capability -> UnsupportedCapability
-        let err = client
-            .dispatch_realtime_create_call(
-                &vm,
-                CodexRealtimeCreateRequest {
-                    account_ref: "vm-r1".to_owned(),
-                    env_generation: None,
-                    binding_generation: None,
-                    request_id: Some("rt-1".to_owned()),
-                    query: Some("intent=quicksilver&architecture=avas".to_owned()),
-                    content_type: "application/sdp".to_owned(),
-                    body: Bytes::from_static(b"v=0\r\n"),
-                    extra_headers: HeaderMap::new(),
-                },
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .err()
-            .expect("must fail when realtime_calls capability is absent");
-        assert!(matches!(
-            err,
-            CodexKernelFeatureError::UnsupportedCapability {
-                capability: "realtime_calls",
-                ..
-            }
-        ));
-
-        // 2) Enable capability -> create call -> sideband WS upgrade echo -> hangup
-        advertise_rt.store(true, Ordering::SeqCst);
-        client.invalidate_capability_cache();
-        let mut created = client
-            .dispatch_realtime_create_call(
-                &vm,
-                CodexRealtimeCreateRequest {
-                    account_ref: "vm-r1".to_owned(),
-                    env_generation: None,
-                    binding_generation: None,
-                    request_id: Some("rt-2".to_owned()),
-                    query: Some("intent=quicksilver&architecture=avas".to_owned()),
-                    content_type: "application/sdp".to_owned(),
-                    body: Bytes::from_static(b"v=0\r\n"),
-                    extra_headers: HeaderMap::new(),
-                },
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .expect("realtime create should succeed");
-        assert_eq!(created.response.status, StatusCode::CREATED);
-        assert_eq!(created.call_id.as_deref(), Some("rtc_uds_42"));
-        assert_eq!(created.env_generation, 5);
-        assert_eq!(created.binding_generation, Some(9));
-        let _ = created.response.body.collect_bounded(1024).await.unwrap();
-
-        let sideband = client
-            .connect_realtime_sideband(
-                &vm,
-                CodexRealtimeSidebandRequest {
-                    call_id: "rtc_uds_42".to_owned(),
-                    style: CodexSidebandStyle::RealtimeCalls,
-                    account_ref: Some("vm-r1".to_owned()),
-                    env_generation: Some(5),
-                    binding_generation: Some(9),
-                    request_id: Some("rt-sb".to_owned()),
-                    sec_websocket_key: "dGhlIHNhbXBsZSBub25jZQ==".to_owned(),
-                    sec_websocket_protocol: None,
-                    extra_headers: HeaderMap::new(),
-                },
-                Duration::from_secs(2),
-            )
-            .await
-            .expect("sideband upgrade should succeed");
-        let CodexRealtimeSidebandOutcome::Upgraded {
-            headers,
-            on_upgrade,
-        } = sideband
-        else {
-            panic!("expected 101 Upgraded");
-        };
-        assert_eq!(
-            headers.get("sec-websocket-accept").unwrap(),
-            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-        );
-        let upgraded = on_upgrade.await.expect("UDS upgrade should complete");
-        let mut io = TokioIo::new(upgraded);
-        io.write_all(b"ping-frame").await.unwrap();
-        let mut echoed = [0u8; 10];
-        io.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"ping-frame");
-
-        let mut hang = client
-            .dispatch_realtime_hangup(
-                &vm,
-                CodexRealtimeHangupRequest {
-                    call_id: "rtc_uds_42".to_owned(),
-                    account_ref: Some("vm-r1".to_owned()),
-                    env_generation: Some(5),
-                    binding_generation: Some(9),
-                    request_id: Some("rt-hang".to_owned()),
-                    content_type: Some("application/json".to_owned()),
-                    body: Bytes::from_static(b"{}"),
-                },
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .await
-            .expect("hangup should succeed");
-        assert_eq!(hang.status, StatusCode::OK);
-        let _ = hang.body.collect_bounded(1024).await.unwrap();
-
-        srv_task.abort();
-        let _ = std::fs::remove_dir_all(&project_root);
-    }
-
-    #[test]
-    fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safety() {
-        let file_reg = CodexFileOwnershipRegistry::new(Duration::from_secs(60), 2);
-        let own_a = CodexFileOwnership {
-            api_key_id: CompactString::const_new("key-a"),
-            node_key: NodeKey::from("codex_vm:vm-a"),
-            node_id: CompactString::const_new("vm-a"),
-            account_ref: CompactString::const_new("vm-a"),
-            env_generation: 2,
-            binding_generation: Some(7),
-        };
-        file_reg.record("sediment://file_1", own_a.clone());
-        assert_eq!(
-            file_reg.lookup_checked("file_1", "key-a"),
-            CodexFileLookupResult::Owned(own_a.clone())
-        );
-        assert_eq!(
-            file_reg.lookup_checked("sediment://file_1", "key-b"),
-            CodexFileLookupResult::ForbiddenOwner
-        );
-        assert_eq!(
-            file_reg.lookup_checked("file_unknown", "key-a"),
-            CodexFileLookupResult::NotTracked
-        );
-
-        let extracted = extract_referenced_file_ids(&serde_json::json!({
-            "input": [
-                {"role": "user", "content": [
-                    {"type": "input_audio", "file_id": "file_a"},
-                    {"type": "input_image", "image_url": "sediment://file_img"},
-                    {"type": "input_file", "file_id": "file_pdf"}
-                ]},
-                {"type": "function_call_output", "output": [
-                    {"type": "input_audio", "file_id": "file_tool_audio"}
-                ]}
-            ],
-            "messages": [
-                {"role": "user", "content": [
-                    {"type": "file", "file": {"file_id": "file_chat"}}
-                ]}
-            ]
-        }));
-        assert_eq!(
-            extracted,
-            vec![
-                "file_a",
-                "file_img",
-                "file_pdf",
-                "file_tool_audio",
-                "file_chat"
-            ]
-        );
-
-        let rt_reg = CodexRealtimeCallRegistry::new(Duration::from_secs(60), 4);
-        let seq1 = rt_reg
-            .register(
-                "rtc_same",
-                CompactString::const_new("key-a"),
-                NodeKey::from("codex_vm:vm-a"),
-                CompactString::const_new("vm-a"),
-                CompactString::const_new("vm-a"),
-                3,
-                Some(11),
-            )
-            .unwrap();
-        assert_eq!(
-            rt_reg.lookup_checked("rtc_same", "key-b"),
-            CodexRealtimeLookupResult::ForbiddenOwner
-        );
-        assert!(matches!(
-            rt_reg.lookup_checked("rtc_same", "key-a"),
-            CodexRealtimeLookupResult::Owned(ref b) if b.binding_generation == Some(11)
-        ));
-        // Re-registering same call_id bumps seq; stale seq1 removal must NOT wipe the new entry!
-        let seq2 = rt_reg
-            .register(
-                "rtc_same",
-                CompactString::const_new("key-a"),
-                NodeKey::from("codex_vm:vm-b"),
-                CompactString::const_new("vm-b"),
-                CompactString::const_new("vm-b"),
-                4,
-                Some(12),
-            )
-            .unwrap();
-        assert!(!rt_reg.remove_if_seq("rtc_same", seq1));
-        assert!(matches!(
-            rt_reg.lookup_checked("rtc_same", "key-a"),
-            CodexRealtimeLookupResult::Owned(ref b) if b.node_id == "vm-b"
-        ));
-        assert!(rt_reg.remove_if_seq("rtc_same", seq2));
-        assert_eq!(
-            rt_reg.lookup_checked("rtc_same", "key-a"),
-            CodexRealtimeLookupResult::NotFound
-        );
-    }
-}
+mod tests;

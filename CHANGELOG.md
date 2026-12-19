@@ -1,5 +1,190 @@
 # Changelog
 
+## 2.0.230 — 2026-12-19
+
+- **KVM 槽位能造出真正的 macOS 电脑**（#4630）：kin-computer 升级后，KVM + macOS 槽会拿到完整的 Mac 身份（机型、序列号、固件，以及 `sw_vers`、`sysctl`、`ioreg` 等命令的输出），不再悄悄退回 Linux。Docker 的 macOS 槽也可以选 Apple 芯片或 Intel，并支持自定义电脑规格和真机库。现有 Linux、Windows 槽的身份完全不变。
+- **调度策略真正生效**（#4626）：平衡、填充、缓存优先三种策略不再被「剩余额度最多」抢先，新会话不会再挤到同一个账号上。Gemini 和新建的命名池默认「跟随全局」，改全局策略对它们也生效。
+- **新增 Gemini Helium 模型**（#4628）：Gemini 账号可以用 `gemini-helium`（别名 `gemini-4-helium`），支持五档思考强度，自带计价。已有部署会自动补上这个模型，不覆盖自定义修改。
+- **冷启动的 Claude 槽不再一直卡在「额度用尽」**（#4623）：上游拒绝 5H 却没给重置时间时，等待结束后槽位会自动回到调度，不用再手动刷新。
+- **CRAG 槽的工作目录和记忆目录对得上客户端**（#4622）：网关能及时识别 CRAG 健康检查上报的新能力，不再因读到旧清单而丢掉调用方工作目录；跨系统的 Claude Code 槽会把槽内路径映射回客户端路径，不再把槽内路径漏给客户端。
+- **Codex 槽诊断不会被别的内核蒙混过关**（#4624）：没有共享 socket 时也会校验内核确实属于本槽；诊断和推理用同一套规则找内核地址，配错的槽不会再被当成健康。
+- **自定义电脑规格校验更严**（#4617）：模板没写最低 macOS 版本时，按机型的真实下限检查；字段名和值一样过敏感信息筛查；建槽中途取消或失败会干净回滚；规格库损坏时不能再被读取或清空。
+- **号池、代理、集群、计费、统计、规格页操作统一**（#4615、#4618）：按钮层级一致，危险操作要二次确认，键盘和读屏都能操作，正在编辑的内容不会被刷新冲掉。
+- **升级说明**：槽位载荷换成 `payload-2026.12.19-kin-computer-3`，只换了 kin-computer，镜像启动时会自动刷新 `bin/kin-computer`。已建好的槽保持原身份；想让已有的 KVM macOS 槽变成真 Mac，需要重建它的电脑。CRAG 仍为 `6.0.34`，CRAGGemini 仍为 `0.6.48`。无数据库迁移，无破坏性变更。
+
+## 2.0.229 — 2026-12-19
+
+- **Gemini accounts flagged for Google verification now show the verification link** (#4594): when Google returns 403 `VALIDATION_REQUIRED`, the verification or appeal link comes all the way through to the panel and the error response, so you no longer see only a generic error or a stale "available" status.
+- **Bare refresh tokens from AGY unified login import correctly** (#4600, Fixes #4392): a refresh token with no account-type fields is no longer misidentified as a GCP account and rejected by AGY with "not logged in". The panel no longer insists the cause is always `invalid_grant`.
+- **wrap Claude slots update 5H/7D quota automatically** (#4602, Fixes #4590): quota headers reported inside the stream are now read in, so the panel no longer shows "pending refresh" after a reset with the default config. Kernels already deployed need no upgrade.
+- **Codex slot in-flight counts and status are accurate** (#4585, #4586, #4601): the account card's live in-flight count no longer reads 0. After re-importing credentials, refreshing, or a successful request, the old `oauth_revoked` red box clears. In shared mode, falling back to a healthy standalone kernel is no longer misreported as `codex_kernel_down`.
+- **Stopped Codex slots no longer join scheduling** (#4466): this avoids repeated `account_unknown` failures and pointless failover. Wait times in the logs are split into queueing and scheduling, with no double counting.
+- **Panel device-ban list and "safely passed" counts are accurate** (#4580): permanent bans no longer drop out of the list after 60 minutes. JEV pass decisions are recorded, so "safely passed" no longer stays at 0. Requests that were downgraded and let through are no longer counted as blocked.
+- **Clearer 400 messages** (#4596, #4587): when the upstream returns 400 and the session is not blocked, the message no longer says "the session has been blocked", including with commercial notices enabled. Oversized request bodies return 413 `invalid_request_error`, and a client disconnecting mid-request returns 400 instead of being misreported as 413.
+- **More reliable Responses WebSocket conversations** (#4587): frames over 16 MiB no longer silently drop the connection. Previous history is not concatenated twice. After a reconnect you can continue with `previous_response_id` and the first turn's context is not lost.
+- **Codex short overloads retry on the same slot** (#4587): when the upstream returns `server_is_overloaded`, the gateway switches to a backup slot if one exists. On a single-slot or small pool it retries the same slot up to 2 times, and no longer triggers a 30-second ban. TTFT in scheduling stats counts only the first byte of the current hop.
+- **Gateway memory no longer keeps growing** (#4584): `previous_response_id` long-conversation caches and pending observability buffers now have total and per-entry size caps. Frequent Codex quota write-backs no longer cause a topology refresh storm, and in the container the glibc allocator returns free memory regularly. In load tests, peak memory dropped from near OOM to about 300 MiB.
+- **Custom computer specs and the shared computer database are more robust** (#4591, #4606, #4603): imports validate field completeness and reject keys, MACs and UUIDs. If slot creation or reset fails partway it rolls back cleanly, and a slot whose container is already destroyed is marked stopped and unschedulable instead of staying `running`. Pinned copies follow the slot through the trash and restore.
+- **Codex quota readings are not overwritten by stale values** (#4598): a probe reading no longer overwrites a newer passive one, windows are classified correctly, readings recover after restart or promotion, and kernel error messages are redacted.
+- **Panel experience and safety** (#4605, #4607, #4609, #4610, #4608): dangerous actions now all require a second confirmation and can't be submitted twice. Drafts are no longer lost and number inputs can be cleared and retyped. The subscription page no longer goes blank. The logs page loads its first screen faster. Static pages use 304 negotiation and serve precompressed files. Buttons and focus states have more consistent accessibility.
+- **Other fixes** (#4595, #4597): CJK text and emoji in `/v1/completions` streaming output are no longer garbled. During tier bulk-apply, slots that fail to write are counted as skipped and no longer overwrite their linked accounts.
+- **Gateway and test code split up** (#4583, #4588, #4589, #4581): oversized files were split into smaller modules by responsibility; behaviour is unchanged.
+- **Upgrade notes**: CRAG stays on `payload-2026.12.18-crag-6.0.34` and CRAGGemini stays on `0.6.48`. No new database migrations and no breaking changes. Standard seamless upgrade.
+
+## 2.0.228 — 2026-12-18
+
+- **CRAG 升级到 6.0.34**（#4571）：macOS 槽位里常驻的 Claude Code 和遥测会按 macOS 呈现，不再露出 Linux 痕迹；不会再导出镜像里没有的语言环境。Claude Code 仍为 2.1.337，密钥未轮换。
+- **中途取消的请求按已收到的用量计费**（#4558、#4559）：CRAG、CRAGGemini 请求在首包前或非流式中途被取消，以及 Codex 请求被中断时，已从上游拿到的真实用量会照常记账，不再记成 0；Codex 中断时会先通知上游停下，再给客户端发带用量的结束帧。
+- **槽位可以用共享的自定义电脑规格建机**（#4563）：所有登录成员都能在「规格」页维护同一份自定义规格和真机数据库，建槽时可选只用内置画像、只用共享库或共享库优先；导入时会拦下疑似密钥。
+- **Claude 同会话长回合时更快借到备用槽**（#4568）：主槽在跑长回合时，同会话的短请求最多先等 3 秒就去借空闲的备用槽，不再每次都等满 15 秒。
+- **Codex 槽位额度读数能实时进调度器**（#4578）：手动刷新、探测和后台监控拿到的 Codex 额度，现在会直接推给调度器，重启后也会从记录里恢复，不再一直显示 0/0。
+- **Codex 请求的设备和安装标识补齐**（#4572）：调度和用量日志能看到调用方的设备与安装 ID，每次尝试都能和上游请求号对上；直连发出前先套用槽位登记的身份，不再发出按槽名临时生成的 ID。
+- **Fable 周额度开关能真正打开**（#4536）：2.0.226 加的 `fable_7d_gate` 之前没传到调度器，开了也不生效，现在修好了。
+- **Codex 额度读数更及时**（#4544）：WebSocket 回合会读取流里每回合上报的真实额度，不再反复写入握手时的旧值。
+- **Codex 流中途断开不再把节点打进 5xx 冷却**（#4555）：已经开始输出后断流或超时，会允许下一次请求立刻重试，不用干等 30 秒。
+- **不存在的 Codex 模型不再逐个试遍所有账号**（#4543）：连续两个不同账号都说「不支持这个模型」时直接把原始 400 还给客户端，不再把整段提示词发给每个节点、也不会顺带冷却所有健康节点。
+- **Gemini 凭证受限更稳**（#4553）：一般的 403 只做 2 到 10 分钟递增的临时冷却，到期自动恢复；明确的授权、许可失效仍需换证或人工恢复。宿主准入不再被清理、用量探测的全局锁卡住，Gemini 配额组缺少重试时间时也会按阶梯退避。
+- **调度更准**（#4532、#4542、#4533）：一次 5xx 引起的短暂封禁在换号时不再解绑这台节点上的所有会话；没实测到首字时间的成功请求不再拿整段请求耗时冒充首字时间；非 UTC 时区的每日额度和活跃时段按正确时区计算，不再每 2 秒刷一次时区缺失告警。
+- **槽位不再出现 `setlocale` 告警**（#4561）：只有 `crag-debian13` 镜像保留 `en_US.UTF-8`，其他镜像统一用 `C.UTF-8`，bash 不再刷「cannot change locale」。
+- **网关和调度器代码拆分**（#4534、#4539、#4540、#4545、#4546、#4547、#4549、#4551、#4552、#4556、#4557、#4562、#4564、#4565、#4566、#4567、#4569、#4574、#4577）：把多个超大源文件按职责拆成小模块，行为不变。
+- **升级说明**：CRAG 载荷升级到 `payload-2026.12.18-crag-6.0.34`，按常规流程同步宿主载荷即可，crag-auth 无需更新。CRAGGemini 仍为 `0.6.48`。无新增数据库迁移，无破坏性变更。
+
+## 2.0.227 — 2026-12-18
+
+- **新建 Claude 槽位默认模拟 macOS 电脑**（#4528）：面板「模拟计算机系统」新增默认值（macOS / Linux / Windows / 自动均衡），创建槽位时也可单独指定；macOS 槽位会带上对应的系统目录、用户目录和机型画像。只影响新建槽位，老槽位不变。
+- **Claude Code 槽位环境更像真实电脑**（#4500，配套 CRAG 6.0.33）：槽位不再写入会暴露网关的 Claude Code 环境变量；`# Environment` 按槽位自己的时区、语言和工作目录生成，不再和调用方的系统信息打架；Docker、KVM 槽位的时区与语言各处保持一致，远端和老式 KVM 槽位补齐硬件画像，同一集群的槽位 CPU 型号不再千篇一律。
+- **计费更准，历史金额不再丢**（#4497）：内置的 Gemini 4 系列价格与 Node 侧对齐，不再误套阶梯价；客户端中途断开或上游流被截断时，按已收到的真实用量计费；写库失败的日志会重新排队；面板历史统计、账号累计消费不再被裁剪或低值记录遮住；编辑或轮换 API Key 不会覆盖正在累加的用量。
+- **Codex 远程压缩不再中断当轮对话**（#4521、#4527）：网关会保留上游返回的压缩摘要，不再返回空结果；压缩后客户端在同一连接上发送的新历史会被正确接上，不会把压缩指令和摘要重复提交。
+- **Codex 插话后能在原连接继续**（#4525）：中断正在生成的请求后，客户端会立即收到结束帧，不用再干等 30 多秒。
+- **Codex 响应和用量日志带上实际服务档位**（#4523）：终帧和日志里会显示上游实际回显的档位，请求档位和计费逻辑不变。日志页的 OpenAI `fast` 档位也会显示 Fast 标记（#4530）。
+- **长期不支持某模型的 Codex 账号逐步拉长冷却**（#4531）：同一账号反复报「不支持该模型」时，冷却时间按 15 秒、30 秒、1 分钟、2 分钟、5 分钟递增，不再每 15 秒重试一次；一次成功即复位。
+- **Node 面板模式下 `install.sh upgrade` 不再中途退出**（#4535，Fixes #4513）：升级会等面板真正就绪再刷新槽位，后续的 Gemini 宿主、CRAG 默认版本等步骤能正常跑完。
+- **网关代码拆分**（#4518、#4519）：两个超大源文件按职责拆成小模块，行为不变，便于后续维护。
+- **升级说明**：CRAG 仍为 `payload-2026.12.18-crag-6.0.33`，载荷钉选与 `2.0.226` 相同。CRAGGemini `0.6.48`（修复 ACP 会话失去绑定后状态未重置）已发布到 R2，宿主下次按最新版拉取时自动更新。无新增数据库迁移，无破坏性变更。
+
+## 2.0.226 — 2026-12-18
+
+- **CRAG 升级到 6.0.33**（#4510）：带上 CRAG 侧的 Claude Code 环境隔离加固（宿主机残留的禁用环境变量和凭据不再泄进槽位、`# Memory` 不会被误删、KVM 探测不再暴露云厂商或容器痕迹），新增「不缓存」请求契约，本地合成的 429 会标明来源并带上冷却时长，请求体上限与共享内存通道一致。Claude Code 仍为 2.1.337，密钥未轮换。
+- **Claude 账号额度不点「主动查询」也会实时更新**（#4508，Fixes #4016）：Rust 数据面每次响应带回的 5 小时、7 天和 Fable 周额度会同步到调度、写入数据库并推送到面板，重启或蓝绿切换后从数据库恢复，不再归零。
+- **第三方请求没带缓存标记时不再被强加 1 小时缓存**（#4507，Fixes #4129）：配合 CRAG 6.0.33，上游请求里不会多出调用方没要求的缓存断点；旧版 CRAG 槽位行为不变。
+- **原生 Claude Code 响应回显调用方自己的身份字段**（#4514）：CRAG 和 cli-node 槽位返回的会话、设备、账号字段按本次请求还原，不会把槽内身份透给调用方。
+- **Jev 风险审核支持 TypeSafe 262K 长上下文**（#4467）：「风险审核 → 决策模型」新增默认关闭的长上下文选项，可选 `jev-1.16.0` / `jev-latest`；明确判为超长时直接以 `policy_review_incomplete` 结束本次请求，不放行、不重试、不处罚设备。
+- **正常的 Claude Code 请求不再被风控误拦成 403**（#4505）：风控关闭审核模式时也能区分 CLAUDE.md、Git 状态等系统提示和真正的用户请求，新版 Claude Code 带 id 的系统提示能正确识别，面板里对出厂蒸馏规则的关闭和覆盖设置也能生效了。
+- **Google 账号需要验证时面板能显示验证链接**（#4509）：Google 返回的真实验证链接不会再被当成不安全链接丢掉，必要时会从 agy 日志里补取。
+- **Codex 共享账号可设总并发上限**（#4506）：多个 Codex 槽位用同一个 ChatGPT 账号时，可以用 `codex.quota.account_max_concurrency` 限制这个账号的总并发，避免叠加后触发上游限流。默认关闭。
+- **Fable 周额度可单独停派**（#4492）：新开关 `fable_7d_gate` 在 Fable 专属周窗口用满时只停派 Fable 请求，其他模型和共享的 5 小时 / 7 天额度照常调度。默认关闭。
+- **Fable 等指明范围的 429 不再拖垮整台节点**（#4488）：Fable 周窗口或 Gemini 额度组返回 429 时只冷却对应模型，同一槽位上的 Opus 等其他模型不再跟着被降级。
+- **单节点池不会被 429/529 无限消耗**（#4501）：池里只剩最后一台可用节点时，连续 3 次软降级后会给它一次最多 15 秒的短冷却，请求在恢复等待中排队，不会报 `pool_exhausted`。
+- **短时封禁不再打散粘性会话**（#4495）：一次 5xx 引起的 30 秒临时封禁不再解除这台节点上的所有会话绑定，提示词缓存得以保留；成功请求开始上报首字耗时，慢节点的粘性逃逸能正常触发。
+- **Codex 账号不支持某模型时自动换号**（#4504）：席位被收回或降为免费版后，上游报「该模型不支持 ChatGPT 账号」的 400 会换到其他节点重试，并只冷却这个账号上的该模型，不再一直派到同一个号。
+- **Codex 额度复查通过后立即恢复派单**（#4503）：冷却复查确认额度已重置时，把新的额度读数同步给调度器，没有流量的槽位也能马上重新接单，不再卡在旧的 100% 读数上。
+- **Codex 上下文压缩不再阻塞主对话**（#4494）：后台压缩请求不再在同一会话里排队，主请求不用等压缩跑完（实测此前会多等 30 多秒）才出首字。
+- **Auto Mode 安全分类请求不再排在用户请求前面**（#4484）：Claude Code Auto Mode 每轮的安全分类请求按旁路请求处理，不再占用同一会话的排队顺序。
+- **面板「工具参数流式下发」开关对 Claude 生效**（#4499）：Rust 网关的 CRAG / SHM 路径改读面板配置，开启后大参数工具调用能边生成边下发。
+- **自定义 Gemini 分组池能用上独立 Google AI Plan 账号**（#4491）：默认池为自定义 Gemini 分组的 Key 不再一直报 `pool_exhausted`。
+- **crag-debian13 Docker 槽位能找到 Claude Code**（#4502）：纯 Rust 控制面创建这类槽位时会同步并只读挂载共享 store，面板终端执行 `claude` 不再报「原生 Claude Code 未安装」；共享 store 没挂进控制面容器时明确报错，不再静默挂空目录。
+- **面板 Jev 用量页不再白屏**（#4487）：接口补回已配置 Key 的汇总，页面能正常打开。
+- **缓存探测等本地 200 不再被标成失败**（#4493）：日志详情和「仅看失败」过滤不再把健康缓存、预热拦截等本地短路响应误报为流内失败，历史日志同样适用。
+- **调度诊断更易读**（#4498）：节点在等待冷却或额度窗口时，诊断信息会写明在等什么，不会再显示成长达几十小时的 5xx 封禁。
+- **升级说明**：没有机器指纹的槽位，升级后内部设备 ID 会从按账号生成改为按槽位生成，因此可能变化（#4514）。CRAG 载荷升级到 `payload-2026.12.18-crag-6.0.33`，按常规流程同步宿主载荷即可，crag-auth 无需更新。CRAGGemini `0.6.47` 已发布到 R2，宿主下次按最新版拉取时自动更新，宿主脚本无变化。无新增数据库迁移，无破坏性变更。
+
+## 2.0.225 — 2026-12-17
+
+- **Gemini 宿主准入超时不再直接返回 503，改为换号**（#4486，补 #4425）：`2.0.219` 起，网关在每次 Gemini 请求前都会向宿主确认准入。以前除宿主明确拒绝外，5 秒超时、维护排空、宿主忙碌、连接失败也都记成 `gemini_environment_conflict`，请求直接返回 `503 Gemini turn unavailable`，不换号。现在只有宿主明确拒绝才记 conflict。维护排空进入已有的维护等待重放窗口，宿主忙碌保留 `gemini_operation_busy`，超时或宿主无应答记新 code `gemini_admission_unavailable` 并换到其他账号，原账号不计健康惩罚。准入预算仍为 5 秒，不新增重试。
+- **升级说明（必读）**：网关 `≥ 2.0.219` 需要宿主 `gemini-host.py` 提供 `/infer-admit` 接口。宿主仍是旧版时，网关会走 `/get` + `/license-release-candidate` 兼容路径：要两次等待宿主全局锁，license 缓存过期时还要同步检查，容易超过 5 秒。本版只让这类超时改为换号，不会缩短耗时。请随网关一起把宿主 `scripts/gemini-host.py` 同步到同版本；宿主带本地补丁时先合并补丁再替换。无新增数据库迁移，载荷钉选与 `2.0.224` 相同。
+
+## 2.0.224 — 2026-12-17
+
+- **出厂密码自动恢复只改管理员账号，不会覆盖新设的密码**（#4476，补 #4459）：启动时把旧出厂密码换成 `.env` 新值的那一步，改成在同一条 SQL 里核对 `role = 'admin'` 和读到的旧 hash。`VM2API_ADMIN_USER` 指向同名普通账号时不再改它的密码；读取与写入之间若有人设了自定义密码，也不会被覆盖。
+- **恢复步骤修正**：手动 Docker Compose 部署改完 `.env` 后，必须用 `docker compose up -d vm2api` 重建容器，`docker compose restart` 不会重新读取 `env_file`。`docs/DEPLOY.md` 已同步更新。
+- **自定义用户名的 Docker 槽位能正常启动**（#4480，Refs #4477）：Rust 控制面启动前会先写好 `runtime-etc/{passwd,group}`。以前这两个文件从没写过，Docker 把挂载源建成了目录，runc 拒绝挂载，槽位停在 `runtime_start_failed`。已经残留的目录会被替换成普通文件。
+- **上游过载与账号 429 分开显示**（#4478）：529 / no capacity 503 引起的冷却显示「上游过载」，不再显示「429 限流」；槽位卡片的主徽标也一并修正，不会被误判成「额度限制」。调度与 sticky 迁移行为不变。
+- **面板 JSON 导入保留 AGY 统一登录标记**（#4475，Refs #4392）：导入链路会把显式的 `unified` 布尔值传到宿主，consumer 账号被 cloud client 刷新后不会再变成 `gcp`。
+- **「排队 N」按节点统计**（#4479）：面板每台 VM 的排队数改为粘在这台机器上、等它释放会话占位的请求数，不再把整个池子的排队数投影到每个成员上（十台空闲机器同时显示「排队 10」）。旧版调度器不提供该字段时，仍回退到池级数值。
+- **升级说明**：无新增数据库迁移，载荷钉选与 `2.0.223` 相同。
+
+## 2.0.223 — 2026-12-17
+
+- **不再使用公开的默认管理员密码 `123456`**（#4459，Refs #4436）：新装时，一键脚本和容器入口发现密码为空，会生成随机密码写入 0600 的 `.env`，不在终端或日志里打印。存量账号无论在数据库里还是在 `.env` 里使用 `123456`，登录都会被拒绝，回包和普通密码错误一样。
+- **AGY 统一登录账号模块补齐**（#4470，Refs #4392）：账号模块现在同时认 `antigravity-oauth-token-unified`，只有新文件名的 profile 也能正常续期、查额度、拉模型。续期结果写回读到的那个文件，不会多出一份过期 token。
+- **Responses 视频回调不再丢失**（#4472，Fixes #4471）：上游返回的 `video_metadata_call`、`video_read_call` 及对应结果，在流式、聚合与 WebSocket 输出中都会保留，客户端能拿到 `call_id`。未完成的调用不会被当作可回放的历史；切换账号时这些视频状态与其他凭据相关的历史一起清掉。
+- **升级说明（必读）**：
+  - **一键升级**（`install.sh upgrade`）：如果 `.env` 里还是 `VM2API_ADMIN_PASSWORD=123456`，会自动换成随机密码，面板启动时同步到管理员账号。升级后用 `grep '^VM2API_ADMIN_PASSWORD=' .env` 取回新密码。
+  - **手动 Docker Compose**：升级前先在宿主机 `.env` 里把 `VM2API_ADMIN_PASSWORD` 改成自己的密码（例如 `openssl rand -hex 16` 生成），再重启；启动时会自动把仍是旧密码的管理员账号同步到新值。如果 `.env` 里的密码为空，容器会拒绝启动并提示。
+  - 已经自定义过密码的部署不受影响。无新增数据库迁移，载荷钉选与 `2.0.222` 相同。
+
+## 2.0.222 — 2026-12-17
+
+- **官方额度查到满时调度器能可靠停止派单**（#4464，补 #4446）：官方 `/usage` 查询的读数不再记成被动流量样本。以前这条 100% 读数会回写到 `unified.headers`，看起来比查询本身还新，结果之后每次查询都被它压住，号一直停到窗口自然重置。推送前会先确认目标槽位在调度快照中；没有绑定 `account_uuid` 的槽位按自身 ID 推送。主动采集路径同样会推送。
+- **流式返回的上游过载按过载处理**（#4465）：首个数据帧前就在流内报出的过载（如 Codex 的 `server_is_overloaded`），与 HTTP 5xx 过载一样判为 `Overloaded529`，不再当作普通 5xx 临时封号 30 秒并走节点冷却阶梯。4xx 和内核队列满的判定不变。
+- **共享 Codex 内核的生图、搜索、文件、实时通话按槽位寻址**（#4460）：这些接口改用槽位 `vm_id` 定位共享内核中的账号，与注册时一致，不再因为用了 ChatGPT 账号 UUID 而返回 404 或 502。
+- **主动查询没有确认窗口更新时不再提示成功**（#4463）：后端没有确认任何额度窗口时，页面提示「查询完成，未确认有额度窗口更新」，不再显示「已更新官方额度」。
+- **CI 稳定性**（#4461）：放宽 agent session 空闲超时用例的时间窗，修复高负载下的偶发失败。只改测试，生产代码不变。
+- **升级说明**：无新增数据库迁移，载荷钉选与 `2.0.221` 相同。
+
+## 2.0.221 — 2026-12-17
+
+- **CRAG 首次输出超时不再变成 502 并冷却槽位**（#4454，Refs #4349）：原生 Anthropic SSE 的 `timeout_error` 改为解码成可重试的 504，所有 Anthropic SSE 通道（包括 API 直连）都会生效。对于 CRAG 精确的 `request timed out: first_output`，调度器改按首字节超时处理，不再计入槽位健康惩罚，也就不会触发 `server_5xx` 冷却，进而导致号池耗尽。客户端收到的错误原文不变，超时预算和重试策略也不变。
+- **工具调用后不再多出一行孤立文字**（#4453，Refs #4434）：开启路径或占位符还原时，文本末尾暂存的字符会在切换到下一个内容块（工具调用、思考、引用等）之前输出，不再延迟到响应结束，被排到 `tool_use` 之后。流式与非流式响应都已修复。
+- **AGY 统一登录可以正常提交，账号类型保持不变**（#4455，Refs #4392）：终端登录同时识别 `antigravity-oauth-token-unified`，授权完成后可以正常提交，凭据不再随临时目录一起丢失。刷新令牌时写回原文件名，并保留已记录的 `auth_method`，consumer 账号不会因为被 cloud client 刷新而变成 `gcp`，也就不会再出现 AGY 提示未登录的问题。
+- **删除已保存的 API 渠道后刷新不再重新出现**（#4456）：已保存的渠道删除前需要二次确认，确认后立即提交删除；未保存的草稿只在本地移除。
+- **升级说明**：无新增数据库迁移，载荷钉选与 `2.0.220` 相同。
+
+## 2.0.220 — 2026-12-17
+
+- **GPT 登录和文件导入后自动查询额度**（#4447）：OAuth 换票或账号文件导入成功后立即查询一次额度，列表、详情和仪表盘同步更新，有效的 0% 也算已探测。查询超时或无结果时保留登录成功状态并提示稍后重试；GPT 未探测卡片可单独点「刷新额度」。
+- **代理探测缺少出口 IP 时不再提示成功**（#4448）：探测只返回连通性和延迟时不再以成功样式显示「出口 未知」；同一代理的历史读数明确标注「上次记录」，并引导到代理管理测地理。
+- **导入槽位包时不再把空代理名写成 `"null"`**（#4445）：未命名代理导入后保持未命名，复用已有代理时保留原名称。
+- **官方额度查询为满时调度器停止派单**（#4446）：wrap 内核路径不回传限流响应头，此前面板官方查询已显示 5h/7d 额度耗尽，调度器仍继续向该账号派发新请求。现在官方查询结果落库后，按账号绑定的槽位推送给调度器，额度满的号会被暂停到重置时间；之后查询恢复正常或窗口重置后立即恢复派单，较新的真实流量读数优先。
+- **升级说明**：无新增数据库迁移，载荷钉选与 `2.0.219` 相同。
+
+## 2.0.219 — 2026-12-17
+
+- **修复 Auto 模式回退客户端内置安全检查**（#4437，Fixes #4423）：路径虚拟化、Git SHA 映射或脱敏还原让响应退出原生透传后，flat-IR 重编码链路会丢弃 `safeguard_results`。现在流式 `message_delta` 与非流式响应都无损透传，`tool_use_ids` 和 `status.tool_uses` 还原为客户端 ID，带 `stop_sequences` / `max_tokens` 的 CRAG 请求同样保留。Auto 模式不再每次 `tool_use` 后额外发起审查请求。
+- **CRAG 提示词时区与语言取当前 VM 配置，载荷升级至 `6.0.32`**（#4429、#4432、#4439）：工作目录只取自调用方，缺失的系统环境字段由槽位补齐；普通请求与 `count_tokens` 优先使用 VM 配置的时区和语言。默认钉选 `payload-2026.12.17-crag-6.0.32`。
+- **面板提速与用量窗口对齐**（#4435 等）：health 桶查询改为两段聚合，并按 UTC 解析分钟桶；live 凭据探测并发由 10 提升到 32，`/vms` 与 `billingStats` 回到 1 秒以内。Rust 面板与 WebUI 的 5H、7D 用量及重置窗口按凭证与采样时间合并，各视图读数一致。
+- **修复建槽时出口误判已绑满**（#4442）：建槽选出口时改读出口池全局 `bind_limit`，不再固定按 5 判断，绑定 6 个以上槽位的出口不再返回 `409 proxy_unavailable`。
+- **调度与容量**（#4380、#4440、#4415、#4416、#4430）：满载原因分项上报；内核进程槽满时限制新会话；读取 cgroup v1 统计，容量调节器不再静默跳过；wrap 内核本地容量 503 归为 KernelBusy；`expected_slots` 改读真实 routing 文件。
+- **缓存、协议与风控**（#4424、#4426、#4438）：1h 缓存前缀的 verified read 跟随缓存自身生命周期，停顿超过 5 分钟不再误判为冷请求而切号；容错 kin-codex-kernel 缺少 `data:` 前缀的多行 JSON 帧，模型错误不再变成 502；Node 回退路径的相似拒答只拦截并计数，不再累计设备违规。
+- **Gemini 登录与面板升级**（#4425、#4441、#4422）：收紧 AGY 登录四步准入，断连与失败可重试，Onboarding 确认绑定到本次运行；一键升级后 CRAG 遥测策略确认失败只给警告，不再误报更新失败。
+- **升级说明**：无新增数据库迁移。CRAG 载荷随升级对齐至 `6.0.32`，其余载荷钉选与 `2.0.218` 相同。
+
+## 2.0.218 — 2026-12-17
+
+- **修复 Codex 共享内核 409 身份不一致**（hotfix）：自 `2.0.216` 起，网关会为缺少 `fingerprint_machine_id` 的 Codex 槽位按槽位 ID 推算 `installation_id`，与共享内核登记的 `device_id` 不一致，请求被拒并返回 `409 request installation_id differs from the registered account`。现在已登记的槽位 `device_id` 优先，网关推算值不再覆盖它。
+- **升级说明**：仅更换 `kin-gateway`，无数据库迁移，载荷钉选与 `2.0.217` 相同。
+
+## 2.0.217 — 2026-12-17
+
+- **对齐 Codex CLI `0.177.4` 的 Responses Lite**（#4409）：保留原生指令顺序、工具增量和预热请求，避免请求头与请求体不一致。Codex 共享内核随仓库钉选升级至 `0.5.20`。
+- **修复 Responses 续轮和 WebSocket 取消**（#4414）：引用已完成响应时保留历史消息与工具配置，避免误用上一轮顶层指令。客户端断开后停止上游回放，并加强换槽时的身份与会话隔离。
+- **修正 Gemini 和 Token 计数边界**（#4414）：区分额度耗尽与上下文超限，保留工具错误中的结构化信息，本地估算不把媒体和内部元数据算作可见输出。
+- **修复 CRAG 普通请求的调用方环境透传**（#4421）：保留调用方提供的工作目录、平台和 Shell 等环境字段，缺失字段保持空缺，避免原生 CC 采样到 VM 环境与记忆路径。CRAG 载荷升级至 `6.0.30`，钉选 `payload-2026.12.17-crag-6.0.30`。
+- **升级说明**：无新增数据库迁移，默认仍使用纯 Rust 控制面和全平台 Rust 数据面。其余载荷沿用仓库钉选。
+
+## 2.0.216 — 2026-12-17
+
+本版全面升级 **Codex 原生能力与纯 Rust 控制面生命周期闭环**，修复 **故障切号会话稳定性与 Anthropic 外发句柄清洗**，新增 **纯 Rust Gemini 登录终端与三段式 Onboarding 门禁闭环**，并默认升级 CRAG 至 `6.0.29`（零密钥轮换）：
+
+- **升级 Codex 原生能力、WS 生命周期池与 `/v1/responses` 协议契约**（#4400、#4401、#4405）：升级 Codex 原生能力、WebSocket 生命周期连接池、遥测与 HTTP 自动回退（#4400）；修复 OpenAI/Codex 协议与工具 400、补齐 `CodexKernelOptions` 与 `codex.model_mappings` 映射接线及单工具降级重试（#4401）；补齐 WS `/v1/responses` 协议契约与 `image-model-bridge` 远程图像物化（#4405）。
+- **纯 Rust 控制面补齐 Codex 共享内核单写者、远程节点、调度与目录对齐**（#4397、#4399、#4402、#4403、#4406、#4407）：补齐 Codex 槽位身份回退/导出与瞬态 `ETXTBSY` 启动重试（#4397）；收口共享内核刷新与包导入单写者语义，修复出口换绑身份同步、建槽地理/IP 继承、`computer_profile` 返回与换核即时回收（#4399）；对齐纯 Rust 凭证导入与刷新吊销摘池逻辑（#4402）；补齐纯 Rust 调度器 `credits` 豁免、PG 运行态回写、`usage_limit` 分类与 per-slot 401 重放（#4403）；补齐远程节点/Docker Codex 槽位生命周期、`revive`/清理、迁移停核与管理接口适配（#4406）；对齐 OpenAI `test-models`、`health_probe` 巡检、`daily_session_limit` 接缝与模型目录 `-fast` 暴露（#4407）。
+- **修复故障切号 `outbound_epoch` 稳定化与 Anthropic 外发跨槽清洗**（#4398、#4408）：提取 Responses `thread` 会话粘性键并在 Anthropic 出站侧清洗外来 `thread`/`client_metadata` 等跨协议句柄（#4398）；根治 409 漂移切号后 `outbound_epoch` 归零引发的二次轮换 Session UUID，按 `outbound_epoch` 隔离 `previous_message_id` 并对齐 CC `2.1.337` 顶层字段线序（#4408）。
+- **修复纯 Rust Gemini `agy` 登录终端与三段式 Onboarding 严格门禁闭环**（#4411）：修复纯 Rust 面板 `agy` 登录终端交互，引入持久化四步登录后 Onboarding 状态机，前端面板支持分步进度展示、重试控制与未完成门禁状态隔离。
+- **默认升级 CRAG 至 `6.0.29`**（#4410）：默认钉选 `payload-2026.12.17-crag-6.0.29`（对齐 `dofastted/crag#111`，零密钥轮换），提供伴生 PTY 遥测独立配置/OAuth 隔离、DSR 转义边界修复、冷启动遥测回执 12 秒门控与空闲脏内存自动轮转守卫。
+- **配套版本与升级说明**：无新增数据库迁移，支持直接平滑升级；默认纯 Rust 控制面 + 默认全平台 Rust 数据面；配套 CRAG `6.0.29`（`payload-2026.12.17-crag-6.0.29`，零密钥轮换）、CRAGGemini `0.6.46`（`payload-2026.12.17-gemini-0.6.46`，零密钥轮换）、Claude Code `2.1.337`、AGY `1.5.20`–`1.5.31`（默认 `1.5.27`）、Codex 共享内核 `0.5.9`。宿主机 CRAG 载荷随升级自动对齐至 `6.0.29`。
+
+## 2.0.215 — 2026-12-17
+
+本版聚焦 **Codex / OpenAI 专项修复** 与 **Gemini 并发及面板稳定性修复**，同步默认升级 CRAG 至 `6.0.28` 并上线 CRAGGemini `0.6.46`：纯 Rust 控制面全面打通 Codex/GPT 槽位全生命周期并补齐共享与独立内核 `client_environment` 透传，集中解决 Codex 凭据诊断误报、SOCKS5 代理 502、流式首字前过载未切号、Responses 续传丢工具、虚拟池排队超时及 `gpt-image-2` 目录缺失等高频问题；同时修复纯 Rust 面板 Gemini 在途并发锁死为 `1` 与调度并发容错，并完整对齐 Claude Code `2.1.337` 协议。
+
+- **纯 Rust 控制面全面打通 Codex/GPT 槽位生命周期与内核环境透传**（#4387、#4391）：纯 Rust 控制面完整支持 Codex/GPT 槽位创建、启停、导出、删除与共享内核协议，并补齐共享与独立内核的 `client_environment` 透传，彻底补齐零 Node 模式下 Codex 运维与运行环境一致性。
+- **修复 Codex 凭据诊断、SOCKS5 代理 502 与流式首字前过载未切号**（#4384、#4382、#4374）：修复 Codex 凭据诊断与测试聊天误报 `no_credential`（#4384）；将 `socks5://` 代理自动规范化为 `socks5h://` 避免远端 DNS 失败导致全量 502，同时保留异常绑定便于排障（#4382）；修复 Codex 流式输出首字前遭遇过载时未自动切号的问题（#4374）。
+- **修复 Responses 工具续传丢失、虚拟 Codex 池排队超时与 `gpt-image-2` 目录缺失**（#4383、#4389、#4385）：保留 Responses 续传中的历史工具结果与本轮 `additional_tools` 工具定义（#4383）；虚拟 Codex 池排队超时对齐重试预算，消除无效长等（#4389）；补齐 `gpt-image-2` 系列图像工具模型目录，并确保目录同步写库失败时不提前发布旧缓存（#4385）。
+- **修复纯 Rust 面板 Gemini 并发锁死与调度并发容错**（#4379、#4372）：修复纯 Rust 面板中 Gemini 在途并发锁定显示为 `1`、实时席位流与配额状态缺失的问题（#4379）；对齐调度器 Session 占位、并发容错、冷却与动态遥测口径（#4372），配套下载源最新 CRAGGemini `0.6.46` 载荷。
+- **默认升级 CRAG 至 `6.0.28` 并对齐 Claude Code `2.1.337` 协议**（#4390、#4377、#4378、#4386、#4368）：默认钉选最新 CRAG `6.0.28`（密钥零轮换），网关侧全面对齐 CC `2.1.337` 出站线协议、上下文压缩、辅助会话、内置工具及跨系统工作目录透传，并清理归档历史协议转换代码。
+- **过滤 Anthropic 空思考块、默认本地 Token 估算与部署路径修复**（#4381、#4364、#4373、#4376）：过滤 Anthropic 正文后尾随的空 `thinking` 签名块并保留工具签名（#4381）；`count_tokens` 默认纯本地算法估算并关闭请求上游（#4364）；修复自定义用户名 Docker 容器及集群节点 `crag-debian13` KVM 的 CLI 路径解析（#4373、#4376）。
+- **配套版本与升级说明**：无新增数据库迁移，支持直接平滑升级；默认纯 Rust 控制面 + 默认全平台 Rust 数据面；配套 CRAG `6.0.28`（`payload-2026.12.17-crag-6.0.28`，零密钥轮换）、CRAGGemini `0.6.46`（`payload-2026.12.17-gemini-0.6.46`，零密钥轮换）、Claude Code `2.1.337`、AGY `1.5.20`–`1.5.31`（默认 `1.5.27`）、Codex 共享内核 `0.5.9`。宿主机 CRAG 载荷随升级自动对齐至 `6.0.28`，建议同步更新宿主机 CRAGGemini `0.6.46` 载荷以获得完整 Gemini 并发体验。
+
 ## 2.0.214 — 2026-12-16
 
 Rust 数据面统一协议转换引擎实现 2.6 倍以上吞吐提速，默认同步升级 CRAG 至 `6.0.27` 并上线 CRAGGemini `0.6.45`（支持 AGY 原生音视频输入），新增单凭证全生命周期总消耗展示，同时集中修复纯 Rust 控制面缓存实时失效、自定义镜像 KVM 槽位启动、集成 API Key 越权防护、Claude 长会话缓存续聊误拦与 Gemini 完整包代理导入导出等关键问题。

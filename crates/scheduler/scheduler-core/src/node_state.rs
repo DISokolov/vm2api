@@ -11,7 +11,8 @@ use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
-    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey, TelemetrySource, TransientBanCause,
+    NodeQuotaOverride, NodeTelemetryUpdate, RestrictReason, ScopedSessionKey, TelemetrySource,
+    TransientBanCause,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -30,6 +31,9 @@ pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
 pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 /// Set when `sink_seq > 0` was caused by HTTP 429 rate-limiting (global `restricted_band = 1`).
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
+
+// Six default worker health intervals. PoolHealth supplies the configured window.
+const DEFAULT_KERNEL_HEALTH_WINDOW_MS: u64 = 6 * 5_000;
 
 /// Effective `sink_seq` at `now_ms`.
 ///
@@ -113,10 +117,13 @@ pub struct AtomicNodeFast {
     pub quota_5h_bps: AtomicU32,
     pub quota_7d_bps: AtomicU32,
     pub quota_fable_7d_bps: AtomicU32,
+    pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
+    /// One atomic keeps the zero-capacity signal and its expiry inseparable for ranking.
+    pub kernel_full_until_ms: AtomicU64,
 }
 
 impl Default for AtomicNodeFast {
@@ -138,10 +145,12 @@ impl Default for AtomicNodeFast {
             quota_5h_bps: AtomicU32::new(0),
             quota_7d_bps: AtomicU32::new(0),
             quota_fable_7d_bps: AtomicU32::new(0),
+            quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
             soonest_reset_at_ms: AtomicU64::new(0),
+            kernel_full_until_ms: AtomicU64::new(0),
         }
     }
 }
@@ -245,6 +254,8 @@ impl AtomicNodeFast {
         NodeMetricsSnapshot {
             in_flight: (in_f as u32).saturating_add(ext as u32),
             max_concurrency: eff_max,
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions,
             occupied_seats,
             oldest_idle_held_ms: self.oldest_idle_held_ms.load(Ordering::Acquire),
@@ -253,11 +264,34 @@ impl AtomicNodeFast {
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
             recent_rpm: self.rpm_count.load(Ordering::Acquire),
             max_rpm: cap.max_rpm.unwrap_or(0),
-            quota_util_5h_pct: (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0,
-            quota_util_7d_pct: (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0,
-            soonest_reset_at_ms: match self.soonest_reset_at_ms.load(Ordering::Acquire) {
-                0 => None,
-                ts => Some(ts),
+            quota_util_5h_pct: {
+                let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
+                if reset_5h > 0 && reset_5h <= now_ms {
+                    0.0
+                } else {
+                    (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0
+                }
+            },
+            quota_util_7d_pct: {
+                let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+                if reset_7d > 0 && reset_7d <= now_ms {
+                    0.0
+                } else {
+                    (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0
+                }
+            },
+            soonest_reset_at_ms: {
+                let stored_soonest = self.soonest_reset_at_ms.load(Ordering::Acquire);
+                if stored_soonest > now_ms {
+                    Some(stored_soonest)
+                } else {
+                    let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
+                    let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+                    [reset_5h, reset_7d]
+                        .into_iter()
+                        .filter(|&ts| ts > now_ms)
+                        .min()
+                }
             },
             sink_seq: effective_sink_seq_at(
                 self.sink_seq.load(Ordering::Acquire),
@@ -265,8 +299,18 @@ impl AtomicNodeFast {
                 now_ms,
             ),
             kernel_busy: (flags & FLAG_KERNEL_BUSY) != 0,
+            kernel_slots_full: now_ms < self.kernel_full_until_ms.load(Ordering::Acquire),
         }
     }
+}
+
+/// Upstream readings have independent clocks. The scheduler's default and expired
+/// values are both zero, so its effective admission counters cannot serve as samples.
+#[derive(Clone, Copy, Debug)]
+pub struct QuotaSample {
+    pub used_pct: f32,
+    pub reset_ms: Option<u64>,
+    pub sampled_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -278,12 +322,25 @@ pub struct NodeMutable {
     /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
     /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
     pub dataplane_locked_unschedulable: bool,
+    /// Repeated writes of the same reason must invalidate an in-flight success verdict.
+    pub credential_lock_generation: u64,
+    /// An operator stop can precede or follow a concurrent inference rejection.
+    /// Keep its reason independently while the data plane owns the displayed lock.
+    pub gemini_operator_stop: Option<CompactString>,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
     pub quota_fable_util_7d_pct: f32,
     pub quota_reset_5h_at_ms: Option<u64>,
     pub quota_reset_7d_at_ms: Option<u64>,
+    pub quota_reset_fable_7d_at_ms: Option<u64>,
+    /// Bounded fallback expiry for a rejected 5h/7d/7d_oi reading that lacked a real upstream
+    /// window reset timestamp (#4590). Never replaces a real future `quota_reset_*_at_ms`.
+    pub quota_5h_fallback_expires_at_ms: Option<u64>,
+    pub quota_7d_fallback_expires_at_ms: Option<u64>,
+    pub quota_fable_7d_fallback_expires_at_ms: Option<u64>,
+    pub quota_sample_account: Option<CompactString>,
+    pub quota_samples: [Option<QuotaSample>; 2],
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -306,11 +363,22 @@ pub struct NodeMutable {
     pub model_allowlist_live: Vec<CompactString>,
     pub model_allowlist_live_authoritative: bool,
     pub model_group_quotas: BTreeMap<CompactString, ModelGroupQuotaTelemetry>,
+    pub dataplane_reported_model_group_quotas: bool,
+    pub has_spendable_credits_live: Option<bool>,
+    pub codex_credits_expires_at_ms: Option<u64>,
+    pub codex_credits_balance: Option<CompactString>,
+    pub dataplane_reported_codex_credits: bool,
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
     pub runtime_max_concurrency: Option<u32>,
+    pub dataplane_reported_runtime_max_concurrency: bool,
     pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
+    pub dataplane_reported_kernel_busy: bool,
+    /// Free process slots of the wrap kernel when it reports a number (`ready_slots`);
+    /// `None` = no numeric report, admission falls back to the seat estimate.
+    pub kernel_ready_slots: Option<u32>,
+    pub kernel_ready_slots_until_ms: u64,
 
     // Live capacity / concurrency state
     pub in_flight: u32,
@@ -340,6 +408,9 @@ pub struct NodeMutable {
     pub node_cooldown_reason: Option<CompactString>,
     pub node_cooldown_step: u32,
     pub consecutive_failures: u32,
+    /// Consecutive 429/529 failures the pool-wide anti-avalanche guard downgraded to a soft sink
+    /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
+    pub anti_avalanche_soft_sinks: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
@@ -397,12 +468,20 @@ impl Default for NodeMutable {
             schedulable: true,
             unschedulable_reason: None,
             dataplane_locked_unschedulable: false,
+            credential_lock_generation: 0,
+            gemini_operator_stop: None,
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
             quota_fable_util_7d_pct: 0.0,
             quota_reset_5h_at_ms: None,
             quota_reset_7d_at_ms: None,
+            quota_reset_fable_7d_at_ms: None,
+            quota_5h_fallback_expires_at_ms: None,
+            quota_7d_fallback_expires_at_ms: None,
+            quota_fable_7d_fallback_expires_at_ms: None,
+            quota_sample_account: None,
+            quota_samples: [None; 2],
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,
@@ -421,11 +500,20 @@ impl Default for NodeMutable {
             model_allowlist_live: Vec::new(),
             model_allowlist_live_authoritative: false,
             model_group_quotas: BTreeMap::new(),
+            dataplane_reported_model_group_quotas: false,
+            has_spendable_credits_live: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+            dataplane_reported_codex_credits: false,
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
             runtime_max_concurrency: None,
+            dataplane_reported_runtime_max_concurrency: false,
             cached_cfg_max_concurrency: None,
             kernel_busy: false,
+            dataplane_reported_kernel_busy: false,
+            kernel_ready_slots: None,
+            kernel_ready_slots_until_ms: 0,
             in_flight: 0,
             live_leases: HashSet::new(),
             committed_leases: HashSet::new(),
@@ -445,6 +533,7 @@ impl Default for NodeMutable {
             node_cooldown_reason: None,
             node_cooldown_step: 0,
             consecutive_failures: 0,
+            anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
@@ -460,6 +549,27 @@ impl Default for NodeMutable {
 }
 
 impl NodeMutable {
+    /// Clearing a credential restriction must leave a separate operator stop in force.
+    pub(crate) fn clear_credential_lock(&mut self) {
+        self.dataplane_locked_unschedulable = false;
+        self.schedulable = self.gemini_operator_stop.is_none();
+        self.unschedulable_reason = self.gemini_operator_stop.clone();
+    }
+
+    /// Only telemetry latches observed before the verdict can recover on success.
+    pub(crate) fn recover_gemini_inference_lock(&mut self, generation: u64) {
+        if self.credential_lock_generation == generation
+            && self.dataplane_locked_unschedulable
+            && !self.permanent_unschedulable
+            && matches!(
+                self.unschedulable_reason.as_deref(),
+                Some("auth_dead" | "auth_error")
+            )
+        {
+            self.clear_credential_lock();
+        }
+    }
+
     /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
     pub fn apply_transient_ban(&mut self, cause: TransientBanCause, now_ms: u64) {
         self.transient_ban_until_ms = now_ms.saturating_add(TRANSIENT_BAN_MS).max(1);
@@ -605,6 +715,10 @@ impl NodeMutable {
             || !self.model_allowlist_live.is_empty()
             || self.active_hours_window_live.is_some()
             || self.transient_ban_until_ms != 0
+            || self.has_spendable_credits_live == Some(true)
+            || self.quota_5h_fallback_expires_at_ms.is_some()
+            || self.quota_7d_fallback_expires_at_ms.is_some()
+            || self.quota_fable_7d_fallback_expires_at_ms.is_some()
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -665,10 +779,14 @@ impl NodeMutable {
             (self.quota_fable_util_7d_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
             Ordering::Release,
         );
+        fast.quota_reset_5h_at_ms
+            .store(self.quota_reset_5h_at_ms.unwrap_or(0), Ordering::Release);
         fast.quota_reset_7d_at_ms
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
+        fast.kernel_full_until_ms
+            .store(self.kernel_full_until_ms(), Ordering::Release);
         let max_recent = self
             .recent_sessions
             .iter()
@@ -770,10 +888,48 @@ impl NodeMutable {
         control_plane_only: bool,
         source: TelemetrySource,
     ) -> bool {
+        self.apply_telemetry_scoped_at(upd, control_plane_only, source, crate::now_ms())
+    }
+
+    fn apply_telemetry_scoped_at(
+        &mut self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+        now_ms: u64,
+    ) -> bool {
         let mut became_freer = false;
         let prev_eff_sched = self.effective_schedulable();
         let prev_eff_lic = self.effective_crag_license_ok();
 
+        if source != TelemetrySource::DataPlane && upd.node_key.starts_with("gemini_env:") {
+            if upd.schedulable == Some(true) {
+                self.gemini_operator_stop = None;
+            } else if upd.schedulable == Some(false) {
+                let reason = upd
+                    .unschedulable_reason
+                    .as_ref()
+                    .and_then(|r| r.as_deref())
+                    .unwrap_or("schedulable_false");
+                if matches!(
+                    reason,
+                    "manual_off"
+                        | "manual_disabled"
+                        | "schedulable_false"
+                        | "disabled"
+                        | "account_suspended"
+                        | "account_tos_disabled"
+                ) || reason.contains("ban")
+                {
+                    self.gemini_operator_stop = Some(reason.into());
+                }
+            }
+        }
+
+        // A telemetry refresh cannot replace an explicit Reauth with a recoverable latch.
+        let reauth_locked = self.dataplane_locked_unschedulable
+            && self.unschedulable_reason.as_deref() == Some("reauth_required")
+            && upd.node_key.starts_with("gemini_env:");
         if control_plane_only {
             // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
             // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
@@ -794,7 +950,7 @@ impl NodeMutable {
                     self.unschedulable_reason = reason.clone();
                 }
             }
-        } else {
+        } else if !reauth_locked {
             if let Some(v) = upd.schedulable {
                 if v && !self.schedulable {
                     became_freer = true;
@@ -813,6 +969,11 @@ impl NodeMutable {
                     self.dataplane_locked_unschedulable = false;
                 }
             }
+            if self.dataplane_locked_unschedulable
+                && (upd.schedulable == Some(false) || upd.unschedulable_reason.is_some())
+            {
+                self.credential_lock_generation = self.credential_lock_generation.wrapping_add(1);
+            }
         }
 
         if let Some(v) = upd.active_hours_ok {
@@ -827,24 +988,57 @@ impl NodeMutable {
                     became_freer = true;
                 }
                 self.quota_util_5h_pct = v.clamp(0.0, 100.0);
+                self.quota_5h_fallback_expires_at_ms = None;
             }
             if let Some(v) = upd.quota_util_7d_pct {
                 if v < self.quota_util_7d_pct {
                     became_freer = true;
                 }
                 self.quota_util_7d_pct = v.clamp(0.0, 100.0);
+                self.quota_7d_fallback_expires_at_ms = None;
             }
             if let Some(v) = upd.quota_fable_util_7d_pct {
                 if v < self.quota_fable_util_7d_pct {
                     became_freer = true;
                 }
                 self.quota_fable_util_7d_pct = v.clamp(0.0, 100.0);
+                self.quota_fable_7d_fallback_expires_at_ms = None;
             }
             if let Some(v) = &upd.quota_reset_5h_at_ms {
                 self.quota_reset_5h_at_ms = *v;
+                if v.is_some() {
+                    self.quota_5h_fallback_expires_at_ms = None;
+                }
             }
             if let Some(v) = &upd.quota_reset_7d_at_ms {
                 self.quota_reset_7d_at_ms = *v;
+                if v.is_some() {
+                    self.quota_7d_fallback_expires_at_ms = None;
+                }
+            }
+            if let Some(v) = &upd.quota_reset_fable_7d_at_ms {
+                self.quota_reset_fable_7d_at_ms = *v;
+                if v.is_some() {
+                    self.quota_fable_7d_fallback_expires_at_ms = None;
+                }
+            }
+            if let Some(exp) = upd.quota_5h_fallback_expires_at_ms.filter(|&e| e > 0)
+                && !self.quota_reset_5h_at_ms.is_some_and(|r| r > now_ms)
+            {
+                self.quota_reset_5h_at_ms = None;
+                self.quota_5h_fallback_expires_at_ms = Some(exp);
+            }
+            if let Some(exp) = upd.quota_7d_fallback_expires_at_ms.filter(|&e| e > 0)
+                && !self.quota_reset_7d_at_ms.is_some_and(|r| r > now_ms)
+            {
+                self.quota_reset_7d_at_ms = None;
+                self.quota_7d_fallback_expires_at_ms = Some(exp);
+            }
+            if let Some(exp) = upd.quota_fable_7d_fallback_expires_at_ms.filter(|&e| e > 0)
+                && !self.quota_reset_fable_7d_at_ms.is_some_and(|r| r > now_ms)
+            {
+                self.quota_reset_fable_7d_at_ms = None;
+                self.quota_fable_7d_fallback_expires_at_ms = Some(exp);
             }
         }
         if let Some(v) = upd.host_memory_pressure {
@@ -937,8 +1131,11 @@ impl NodeMutable {
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
         }
-        if !control_plane_only {
-            if let Some(groups) = &upd.model_group_quotas {
+        if let Some(groups) = &upd.model_group_quotas {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_model_group_quotas = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_model_group_quotas {
                 // Merge/upsert per model group key so incremental telemetry updates do not wipe sibling groups.
                 for (group_key, quota) in groups {
                     let key = CompactString::from(group_key.as_str());
@@ -957,6 +1154,40 @@ impl NodeMutable {
                 }
             }
         }
+        if upd.has_spendable_credits.is_some()
+            || upd.codex_credits_expires_at_ms.is_some()
+            || upd.codex_credits_balance.is_some()
+        {
+            let incoming_expires = upd.codex_credits_expires_at_ms.flatten().unwrap_or(0);
+            let current_expires = self.codex_credits_expires_at_ms.unwrap_or(0);
+            let allow_credits = if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_codex_credits = true;
+                true
+            } else if !control_plane_only || !self.dataplane_reported_codex_credits {
+                true
+            } else {
+                // Allow a newer control-plane `/wham/usage` probe to refresh older dataplane state.
+                incoming_expires > current_expires
+            };
+            if allow_credits {
+                let prev_spendable = self.has_spendable_credits_live == Some(true);
+                if let Some(v) = upd.has_spendable_credits {
+                    self.has_spendable_credits_live = Some(v);
+                }
+                if let Some(v) = &upd.codex_credits_expires_at_ms {
+                    self.codex_credits_expires_at_ms = v.filter(|ms| *ms > 0);
+                }
+                if let Some(v) = &upd.codex_credits_balance {
+                    self.codex_credits_balance = v.clone();
+                }
+                if !prev_spendable
+                    && self.has_spendable_credits_live == Some(true)
+                    && self.codex_credits_expires_at_ms.is_some_and(|ms| ms > 0)
+                {
+                    became_freer = true;
+                }
+            }
+        }
         if let Some(v) = upd.external_in_flight {
             if v < self.external_in_flight {
                 became_freer = true;
@@ -972,8 +1203,19 @@ impl NodeMutable {
             }
             self.runtime_capabilities = caps.clone();
         }
-        if !control_plane_only {
-            if let Some(v) = &upd.runtime_max_concurrency {
+        if let Some(add_caps) = &upd.runtime_capabilities_add {
+            for (k, &v) in add_caps {
+                if v && !self.runtime_capabilities.contains_key(k) {
+                    self.runtime_capabilities.insert(k.clone(), true);
+                    became_freer = true;
+                }
+            }
+        }
+        if let Some(v) = &upd.runtime_max_concurrency {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_runtime_max_concurrency = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_runtime_max_concurrency {
                 let prev = self.runtime_max_concurrency;
                 self.runtime_max_concurrency = *v;
                 match (prev, *v) {
@@ -982,12 +1224,29 @@ impl NodeMutable {
                     _ => {}
                 }
             }
-            if let Some(v) = upd.kernel_busy {
+        }
+        if let Some(v) = upd.kernel_busy {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_kernel_busy = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_kernel_busy {
                 if !v && self.kernel_busy {
                     became_freer = true;
                 }
                 self.kernel_busy = v;
             }
+        }
+        if !control_plane_only && let Some(slots) = upd.kernel_ready_slots {
+            // A partial telemetry batch must never extend a previous zero reading.
+            let was_full = self.kernel_ready_slots_at(now_ms) == Some(0);
+            self.kernel_ready_slots = slots;
+            self.kernel_ready_slots_until_ms = slots.map_or(0, |_| {
+                now_ms.saturating_add(
+                    upd.kernel_ready_slots_ttl_ms
+                        .unwrap_or(DEFAULT_KERNEL_HEALTH_WINDOW_MS),
+                )
+            });
+            became_freer |= was_full && self.kernel_ready_slots_at(now_ms) != Some(0);
         }
         if (!prev_eff_sched && self.effective_schedulable())
             || (!prev_eff_lic && self.effective_crag_license_ok())
@@ -1166,10 +1425,31 @@ impl NodeMutable {
         }
     }
 
+    pub fn effective_quota_5h_reset_at_ms(&self) -> Option<u64> {
+        self.quota_reset_5h_at_ms
+            .filter(|&r| r > 0)
+            .or_else(|| self.quota_5h_fallback_expires_at_ms.filter(|&e| e > 0))
+    }
+
+    pub fn effective_quota_7d_reset_at_ms(&self) -> Option<u64> {
+        self.quota_reset_7d_at_ms
+            .filter(|&r| r > 0)
+            .or_else(|| self.quota_7d_fallback_expires_at_ms.filter(|&e| e > 0))
+    }
+
+    pub fn effective_quota_fable_7d_reset_at_ms(&self) -> Option<u64> {
+        self.quota_reset_fable_7d_at_ms
+            .filter(|&r| r > 0)
+            .or_else(|| {
+                self.quota_fable_7d_fallback_expires_at_ms
+                    .filter(|&e| e > 0)
+            })
+    }
+
     pub fn effective_quota_5h_pct(&self, now_ms: u64) -> f32 {
         if self
-            .quota_reset_5h_at_ms
-            .is_some_and(|reset| reset > 0 && reset <= now_ms)
+            .effective_quota_5h_reset_at_ms()
+            .is_some_and(|reset| reset <= now_ms)
         {
             0.0
         } else {
@@ -1179,12 +1459,23 @@ impl NodeMutable {
 
     pub fn effective_quota_7d_pct(&self, now_ms: u64) -> f32 {
         if self
-            .quota_reset_7d_at_ms
-            .is_some_and(|reset| reset > 0 && reset <= now_ms)
+            .effective_quota_7d_reset_at_ms()
+            .is_some_and(|reset| reset <= now_ms)
         {
             0.0
         } else {
             self.quota_util_7d_pct
+        }
+    }
+
+    pub fn effective_quota_fable_7d_pct(&self, now_ms: u64) -> f32 {
+        if self
+            .effective_quota_fable_7d_reset_at_ms()
+            .is_some_and(|reset| reset <= now_ms)
+        {
+            0.0
+        } else {
+            self.quota_fable_util_7d_pct
         }
     }
 
@@ -1204,9 +1495,13 @@ impl NodeMutable {
 
     pub fn compute_soonest_reset_at(&self, now_ms: u64) -> Option<u64> {
         let mut best: Option<u64> = None;
-        for ts in [self.quota_reset_5h_at_ms, self.quota_reset_7d_at_ms]
-            .into_iter()
-            .flatten()
+        for ts in [
+            self.effective_quota_5h_reset_at_ms(),
+            self.effective_quota_7d_reset_at_ms(),
+            self.effective_quota_fable_7d_reset_at_ms(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if ts > now_ms {
                 best = Some(match best {
@@ -1236,6 +1531,19 @@ impl NodeMutable {
         effective_sink_seq_at(self.sink_seq, self.sink_expires_at_ms, now_ms)
     }
 
+    pub(crate) fn kernel_ready_slots_at(&self, now_ms: u64) -> Option<u32> {
+        self.kernel_ready_slots
+            .filter(|_| now_ms < self.kernel_ready_slots_until_ms)
+    }
+
+    pub(crate) fn kernel_full_until_ms(&self) -> u64 {
+        if self.kernel_ready_slots == Some(0) {
+            self.kernel_ready_slots_until_ms
+        } else {
+            0
+        }
+    }
+
     pub fn snapshot_metrics_at(
         &self,
         cap: &NodeCapacityConfig,
@@ -1244,6 +1552,8 @@ impl NodeMutable {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
             max_concurrency: self.effective_max_concurrency(cap),
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions: self.active_sessions.len() as u32,
             occupied_seats: self.occupied_seat_count_at(now_ms),
             oldest_idle_held_ms: self.oldest_idle_held_last_seen_ms(now_ms),
@@ -1257,6 +1567,7 @@ impl NodeMutable {
             soonest_reset_at_ms: self.compute_soonest_reset_at(now_ms),
             sink_seq: self.effective_sink_seq(now_ms),
             kernel_busy: self.kernel_busy,
+            kernel_slots_full: now_ms < self.kernel_full_until_ms(),
         }
     }
 
@@ -1265,6 +1576,8 @@ impl NodeMutable {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
             max_concurrency: self.effective_max_concurrency(cap),
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions: self.active_sessions.len() as u32,
             occupied_seats,
             oldest_idle_held_ms,
@@ -1278,6 +1591,7 @@ impl NodeMutable {
             soonest_reset_at_ms: self.compute_soonest_reset_unfiltered(),
             sink_seq: self.sink_seq,
             kernel_busy: self.kernel_busy,
+            kernel_slots_full: crate::now_ms() < self.kernel_full_until_ms(),
         }
     }
 }
@@ -1314,8 +1628,82 @@ impl NodeRuntimeState {
         control_plane_only: bool,
         source: TelemetrySource,
     ) -> bool {
+        self.apply_telemetry_scoped_synced_at(
+            upd,
+            control_plane_only,
+            source,
+            crate::now_ms(),
+            None,
+        )
+    }
+
+    pub(crate) fn apply_telemetry_scoped_synced_at(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+        now_ms: u64,
+        account: Option<&CompactString>,
+    ) -> bool {
         let mut st = self.inner.lock();
-        let freer = st.apply_telemetry_scoped(upd, control_plane_only, source);
+        // An official probe reading sampled before the node's latest traffic response for the
+        // same account must not overwrite that response's window (#4578 review): judge each
+        // window against its ingress sample time, under the node lock.
+        let trimmed;
+        let upd = match upd.quota_sampled_at_ms {
+            Some(sampled_at) if upd.quota_official_probe == Some(true) => {
+                let current = account.is_some() && st.quota_sample_account.as_ref() == account;
+                let newer = |i: usize| {
+                    current && st.quota_samples[i].is_some_and(|s| s.sampled_ms > sampled_at)
+                };
+                if newer(0) || newer(1) {
+                    let mut u = upd.clone();
+                    if newer(0) {
+                        u.quota_util_5h_pct = None;
+                        u.quota_reset_5h_at_ms = None;
+                    }
+                    if newer(1) {
+                        u.quota_util_7d_pct = None;
+                        u.quota_reset_7d_at_ms = None;
+                    }
+                    trimmed = u;
+                    &trimmed
+                } else {
+                    upd
+                }
+            }
+            _ => upd,
+        };
+        let freer = st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms);
+        // Only timestamp the response at ingress. The same headers can be replayed
+        // at lease release, after a later official query has already completed.
+        // Official probe batches are admission facts, not traffic observations: keep them
+        // out of the passive sample cache (they would merge back into `unified.headers`,
+        // look newer than the probe itself, and suppress every later probe).
+        if source == TelemetrySource::DataPlane
+            && !upd.quota_official_probe.unwrap_or(false)
+            && let Some(account) = account
+        {
+            if st.quota_sample_account.as_ref() != Some(account) {
+                st.quota_samples = [None; 2];
+                st.quota_sample_account = Some(account.clone());
+            }
+            let windows = [
+                (upd.quota_util_5h_pct, upd.quota_reset_5h_at_ms),
+                (upd.quota_util_7d_pct, upd.quota_reset_7d_at_ms),
+            ];
+            for (slot, (pct, reset)) in st.quota_samples.iter_mut().zip(windows) {
+                if let Some(used_pct) = pct.filter(|p| p.is_finite()) {
+                    *slot = Some(QuotaSample {
+                        used_pct: used_pct.clamp(0.0, 100.0),
+                        reset_ms: reset.unwrap_or_else(|| {
+                            slot.and_then(|s| s.reset_ms).filter(|ms| *ms > now_ms)
+                        }),
+                        sampled_ms: now_ms,
+                    });
+                }
+            }
+        }
         st.sync_fast(&self.fast);
         freer
     }
@@ -1366,6 +1754,11 @@ impl NodeRuntimeState {
 pub struct NodeMetricsSnapshot {
     pub in_flight: u32,
     pub max_concurrency: u32,
+    /// In-flight leases across every node sharing this node's upstream account, and the
+    /// configured `codex.quota.account_max_concurrency`. Both are `0` when the cap is off or
+    /// the node is not aggregated, which keeps every existing metric consumer unchanged.
+    pub account_in_flight: u32,
+    pub account_max_concurrency: u32,
     pub active_sessions: u32,
     pub occupied_seats: u32,
     pub oldest_idle_held_ms: u64,
@@ -1379,6 +1772,8 @@ pub struct NodeMetricsSnapshot {
     pub soonest_reset_at_ms: Option<u64>,
     pub sink_seq: u64,
     pub kernel_busy: bool,
+    /// Separate from kernel-wide busy because an own session can reuse its process.
+    pub kernel_slots_full: bool,
 }
 
 impl NodeMetricsSnapshot {
@@ -1387,15 +1782,76 @@ impl NodeMetricsSnapshot {
         self.quota_util_5h_pct.max(self.quota_util_7d_pct)
     }
 
+    /// True when the shared upstream account is at `codex.quota.account_max_concurrency`.
+    /// `account_max_concurrency == 0` means the cap is off.
+    #[inline]
+    pub fn account_saturated(&self) -> bool {
+        self.account_max_concurrency > 0 && self.account_in_flight >= self.account_max_concurrency
+    }
+
+    /// True when this node cannot take one more concurrent request because of its own
+    /// concurrency cap or the shared account cap.
+    #[inline]
+    pub fn concurrency_saturated(&self) -> bool {
+        self.max_concurrency == 0
+            || self.in_flight >= self.max_concurrency
+            || self.account_saturated()
+    }
+
+    /// Same snapshot with every concurrency counter cleared: what the node would look like
+    /// with nothing in flight (used to ask "would waiting help?").
+    #[inline]
+    pub fn idle_copy(&self) -> Self {
+        let mut idle = *self;
+        idle.in_flight = 0;
+        idle.account_in_flight = 0;
+        idle
+    }
+
     #[inline]
     pub fn has_free_slot(&self) -> bool {
         !self.kernel_busy
+            && !self.kernel_slots_full
             && self.max_concurrency > 0
             && self.in_flight < self.max_concurrency
+            && !self.account_saturated()
             && (self.max_sessions == 0 || self.active_sessions < self.max_sessions)
             && (self.max_primary_sessions == 0
                 || self.active_primary_sessions < self.max_primary_sessions)
             && (self.max_rpm == 0 || self.recent_rpm < self.max_rpm)
+    }
+
+    /// Per-condition saturation breakdown of `!has_free_slot()`: reports the exact
+    /// cause(s) so the panel can say WHY a node is saturated. Mirrors the
+    /// conjuncts of `has_free_slot()` one by one; a zero/unlimited cap means the
+    /// condition cannot saturate and is skipped. `max_concurrency == 0` means
+    /// "unconfigured" and saturates like `has_free_slot()` does (mirrored here)
+    /// because the node is not dispatchable in that state.
+    ///
+    /// One condition can hide another (e.g. `kernel_busy` with a full seat book):
+    /// all matching conditions are reported, same as the classifier would have
+    /// collapsed them into the single legacy `SeatsFull`.
+    pub fn saturation_reasons(&self, out: &mut SmallVec<[RestrictReason; 4]>) {
+        if self.kernel_busy || self.kernel_slots_full {
+            out.push(RestrictReason::KernelBusy);
+        }
+        if self.max_concurrency == 0
+            || self.in_flight >= self.max_concurrency
+            || self.account_saturated()
+        {
+            out.push(RestrictReason::ConcurrencyFull);
+        }
+        if self.max_sessions > 0 && self.active_sessions >= self.max_sessions {
+            out.push(RestrictReason::SessionsFull);
+        }
+        if self.max_primary_sessions > 0
+            && self.active_primary_sessions >= self.max_primary_sessions
+        {
+            out.push(RestrictReason::SeatsFull);
+        }
+        if self.max_rpm > 0 && self.recent_rpm >= self.max_rpm {
+            out.push(RestrictReason::RpmFull);
+        }
     }
 
     /// True when the node has both a free in-flight concurrency slot AND an unoccupied execution seat
@@ -1520,4 +1976,388 @@ fn is_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("5h")
         || lower.contains("7d")
         || lower.contains("limit")
+}
+
+#[cfg(test)]
+mod official_probe_ordering_tests {
+    use super::*;
+    use scheduler_proto::NodeKey;
+
+    const KEY: &str = "codex_vm:vm-a";
+    const T0: u64 = 1_800_000_000_000;
+
+    fn passive(pct_5h: f32, pct_7d: f32) -> NodeTelemetryUpdate {
+        NodeTelemetryUpdate {
+            node_key: NodeKey::from(KEY),
+            quota_util_5h_pct: Some(pct_5h),
+            quota_util_7d_pct: Some(pct_7d),
+            ..Default::default()
+        }
+    }
+
+    fn probe(pct_5h: f32, pct_7d: f32, sampled_at_ms: u64) -> NodeTelemetryUpdate {
+        NodeTelemetryUpdate {
+            node_key: NodeKey::from(KEY),
+            quota_util_5h_pct: Some(pct_5h),
+            quota_util_7d_pct: Some(pct_7d),
+            quota_reset_5h_at_ms: Some(Some(T0 + 3_600_000)),
+            quota_official_probe: Some(true),
+            quota_sampled_at_ms: Some(sampled_at_ms),
+            ..Default::default()
+        }
+    }
+
+    fn apply(rt: &NodeRuntimeState, upd: &NodeTelemetryUpdate, at: u64, account: &str) {
+        rt.apply_telemetry_scoped_synced_at(
+            upd,
+            false,
+            TelemetrySource::DataPlane,
+            at,
+            Some(&CompactString::from(account)),
+        );
+    }
+
+    fn reading(rt: &NodeRuntimeState) -> (f32, f32, Option<u64>) {
+        let st = rt.inner.lock();
+        (
+            st.quota_util_5h_pct,
+            st.quota_util_7d_pct,
+            st.quota_reset_5h_at_ms,
+        )
+    }
+
+    /// The probe sampled 30% before a traffic response reported 100%, and is pushed after it:
+    /// the newer traffic reading keeps the gate closed.
+    #[test]
+    fn an_older_probe_reading_does_not_overwrite_a_newer_traffic_reading() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0), T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (100.0, 40.0, None));
+    }
+
+    /// A probe sampled after the last traffic response wins.
+    #[test]
+    fn a_newer_probe_reading_replaces_an_older_traffic_reading() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0, "acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 5_000), T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
+
+    /// Windows are judged independently: only the window with a newer traffic sample is kept.
+    #[test]
+    fn only_the_window_with_a_newer_traffic_sample_is_kept() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(10.0, 40.0), T0, "acct");
+        apply(
+            &rt,
+            &NodeTelemetryUpdate {
+                node_key: NodeKey::from(KEY),
+                quota_util_5h_pct: Some(100.0),
+                ..Default::default()
+            },
+            T0 + 5_000,
+            "acct",
+        );
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 2_000), T0 + 9_000, "acct");
+
+        let (u5, u7, reset5) = reading(&rt);
+        assert_eq!(u5, 100.0, "5h traffic sample is newer than the probe");
+        assert_eq!(reset5, None, "the kept window keeps its own reset");
+        assert_eq!(u7, 12.0, "7d traffic sample is older than the probe");
+    }
+
+    /// Traffic samples of a previous credential do not outrank a probe of the current one.
+    #[test]
+    fn traffic_samples_of_a_previous_account_do_not_block_the_probe() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "old-acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0), T0 + 9_000, "new-acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
+
+    /// An official reading without a sample time (Claude probe push, restart seeds) keeps the
+    /// unconditional behaviour.
+    #[test]
+    fn a_probe_without_a_sample_time_applies_unconditionally() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "acct");
+        let mut upd = probe(30.0, 12.0, T0);
+        upd.quota_sampled_at_ms = None;
+
+        apply(&rt, &upd, T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
+}
+
+#[cfg(test)]
+mod saturation_split_tests {
+    use super::*;
+    use scheduler_proto::RestrictReason;
+
+    #[derive(Default)]
+    struct MetricsSpec {
+        kernel_busy: bool,
+        in_flight: u32,
+        max_concurrency: u32,
+        active_sessions: u32,
+        max_sessions: u32,
+        active_primary: u32,
+        max_primary: u32,
+        recent_rpm: u32,
+        max_rpm: u32,
+    }
+
+    impl MetricsSpec {
+        fn build(&self) -> NodeMetricsSnapshot {
+            NodeMetricsSnapshot {
+                in_flight: self.in_flight,
+                max_concurrency: self.max_concurrency,
+                account_in_flight: 0,
+                account_max_concurrency: 0,
+                active_sessions: self.active_sessions,
+                occupied_seats: self.active_sessions,
+                oldest_idle_held_ms: 0,
+                max_sessions: self.max_sessions,
+                active_primary_sessions: self.active_primary,
+                max_primary_sessions: self.max_primary,
+                recent_rpm: self.recent_rpm,
+                max_rpm: self.max_rpm,
+                quota_util_5h_pct: 0.0,
+                quota_util_7d_pct: 0.0,
+                soonest_reset_at_ms: None,
+                sink_seq: 0,
+                kernel_busy: self.kernel_busy,
+                kernel_slots_full: false,
+            }
+        }
+    }
+
+    fn reasons(m: &NodeMetricsSnapshot) -> Vec<RestrictReason> {
+        let mut out = SmallVec::new();
+        m.saturation_reasons(&mut out);
+        out.into_vec()
+    }
+
+    /// Free node: no saturation reasons at all (and `has_free_slot()` true).
+    #[test]
+    fn free_node_reports_nothing() {
+        let m = MetricsSpec {
+            max_concurrency: 8,
+            max_sessions: 2,
+            max_primary: 2,
+            ..Default::default()
+        }
+        .build();
+        assert!(m.has_free_slot());
+        assert!(reasons(&m).is_empty());
+    }
+
+    /// The vm-24 panel case: concurrency saturated while the seat book is nearly empty.
+    /// The split names `ConcurrencyFull` instead of the legacy misleading `SeatsFull`.
+    #[test]
+    fn concurrency_only_names_concurrency_full() {
+        let m = MetricsSpec {
+            in_flight: 8,
+            max_concurrency: 8,
+            active_sessions: 3,
+            max_sessions: 20,
+            active_primary: 2,
+            max_primary: 20,
+            recent_rpm: 11,
+            max_rpm: 80,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::ConcurrencyFull]);
+    }
+
+    /// Primary-session book full (active_primary_sessions at max_primary_sessions): the
+    /// one condition that legitimately reports `SeatsFull` (会话占位, not the physical
+    /// sticky seat book). Constructed realistic: primary <= total sessions <= cap.
+    #[test]
+    fn primary_sessions_full_names_seats_full() {
+        let m = MetricsSpec {
+            in_flight: 1,
+            max_concurrency: 8,
+            active_sessions: 4,
+            max_sessions: 20,
+            active_primary: 4,
+            max_primary: 4,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::SeatsFull]);
+    }
+
+    /// Session window full (active_sessions at max_sessions): `SessionsFull`.
+    #[test]
+    fn sessions_full_names_sessions_full() {
+        let m = MetricsSpec {
+            in_flight: 1,
+            max_concurrency: 8,
+            active_sessions: 2,
+            max_sessions: 2,
+            active_primary: 1,
+            max_primary: 20,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::SessionsFull]);
+    }
+
+    /// RPM cap reached: `RpmFull`.
+    #[test]
+    fn rpm_cap_names_rpm_full() {
+        let m = MetricsSpec {
+            in_flight: 1,
+            max_concurrency: 8,
+            active_sessions: 1,
+            max_sessions: 2,
+            active_primary: 1,
+            max_primary: 2,
+            recent_rpm: 80,
+            max_rpm: 80,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::RpmFull]);
+    }
+
+    /// Wrap kernel self-reported busy: `KernelBusy` even with all books empty.
+    #[test]
+    fn kernel_busy_names_kernel_busy() {
+        let m = MetricsSpec {
+            kernel_busy: true,
+            max_concurrency: 8,
+            max_sessions: 2,
+            max_primary: 2,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::KernelBusy]);
+    }
+
+    /// `max_concurrency == 0` (unconfigured) is not free, mirroring `has_free_slot()`.
+    #[test]
+    fn zero_concurrency_cap_saturates_like_has_free_slot() {
+        let m = MetricsSpec {
+            max_sessions: 2,
+            max_primary: 2,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::ConcurrencyFull]);
+    }
+
+    /// Multiple conditions at once: all are reported, in declaration order, so a
+    /// kernel_busy node with a full seat book shows both causes.
+    #[test]
+    fn multiple_conditions_all_reported() {
+        let m = MetricsSpec {
+            kernel_busy: true,
+            in_flight: 8,
+            max_concurrency: 8,
+            active_sessions: 20,
+            max_sessions: 20,
+            active_primary: 20,
+            max_primary: 20,
+            recent_rpm: 80,
+            max_rpm: 80,
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(
+            reasons(&m),
+            vec![
+                RestrictReason::KernelBusy,
+                RestrictReason::ConcurrencyFull,
+                RestrictReason::SessionsFull,
+                RestrictReason::SeatsFull,
+                RestrictReason::RpmFull,
+            ]
+        );
+    }
+
+    /// Zero caps are skipped: unlimited sessions/primary/RPM never report as saturated.
+    #[test]
+    fn unlimited_caps_are_skipped() {
+        let m = MetricsSpec {
+            max_concurrency: 8,
+            active_sessions: 999,
+            active_primary: 999,
+            recent_rpm: 999,
+            ..Default::default()
+        }
+        .build();
+        assert!(m.has_free_slot());
+        assert!(reasons(&m).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fast_snapshot_quota_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_metrics_fast_decays_expired_quotas_and_unexpired_soonest_reset() {
+        let cap = NodeCapacityConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        };
+        let fast = AtomicNodeFast::default();
+        let node = NodeMutable {
+            quota_util_5h_pct: 82.5,
+            quota_util_7d_pct: 64.0,
+            quota_reset_5h_at_ms: Some(10_000),
+            quota_reset_7d_at_ms: Some(50_000),
+            ..Default::default()
+        };
+        node.sync_fast(&fast);
+
+        // Both windows unexpired: keep reported usage and soonest 5h reset.
+        let before = fast.snapshot_metrics_fast(&cap, 5_000);
+        assert_eq!(before.quota_util_5h_pct, 82.5);
+        assert_eq!(before.quota_util_7d_pct, 64.0);
+        assert_eq!(before.soonest_reset_at_ms, Some(10_000));
+
+        // At 5h boundary (`reset_5h <= now_ms`), 5h usage decays to 0 and soonest advances to 7d.
+        let at_5h_reset = fast.snapshot_metrics_fast(&cap, 10_000);
+        assert_eq!(at_5h_reset.quota_util_5h_pct, 0.0);
+        assert_eq!(at_5h_reset.quota_util_7d_pct, 64.0);
+        assert_eq!(at_5h_reset.soonest_reset_at_ms, Some(50_000));
+
+        // Once 7d also expires (`reset_7d <= now_ms`), both windows decay and soonest clears.
+        let after_both = fast.snapshot_metrics_fast(&cap, 50_000);
+        assert_eq!(after_both.quota_util_5h_pct, 0.0);
+        assert_eq!(after_both.quota_util_7d_pct, 0.0);
+        assert_eq!(after_both.soonest_reset_at_ms, None);
+
+        // Missing reset timestamps (`0`) never trigger spurious expiry decay.
+        let unset_resets = NodeMutable {
+            quota_util_5h_pct: 45.0,
+            quota_util_7d_pct: 30.0,
+            ..Default::default()
+        };
+        unset_resets.sync_fast(&fast);
+        let unset = fast.snapshot_metrics_fast(&cap, 50_000);
+        assert_eq!(unset.quota_util_5h_pct, 45.0);
+        assert_eq!(unset.quota_util_7d_pct, 30.0);
+        assert_eq!(unset.soonest_reset_at_ms, None);
+    }
 }

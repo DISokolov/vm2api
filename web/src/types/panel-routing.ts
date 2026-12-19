@@ -43,17 +43,12 @@ export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
 
 /**
  * `routing.compatibility.count_tokens_mode`。
- * - `calibrated`（默认）：转发上游计数并自动校算扣减网关注入的 system / 工具改写开销；不支持时回退本地估算。
- * - `local`：纯本地 CJK 感知与结构化估算，不发起上游请求。
- * - `passthrough`：上游原值透传（遵循预设遮罩规则），不支持时回退本地估算。
+ * 固定为 `local`：纯本地 CJK 感知与结构化开销估算，不发起上游请求、不选号、不绑定 sticky、不计费；
+ * 兼容读取历史 `calibrated` / `passthrough` 等旧值并在保存时归一化为 `local`。
  */
-export const COUNT_TOKENS_MODES = [
-  'calibrated',
-  'local',
-  'passthrough',
-] as const
+export const COUNT_TOKENS_MODES = ['local'] as const
 export type CountTokensMode = (typeof COUNT_TOKENS_MODES)[number]
-export const DEFAULT_COUNT_TOKENS_MODE: CountTokensMode = 'calibrated'
+export const DEFAULT_COUNT_TOKENS_MODE: CountTokensMode = 'local'
 
 /**
  * persona / overlay 模板的一个 system 块。
@@ -332,6 +327,7 @@ export type JevInterceptConfig = {
     block_if_below: boolean
     fail_open: boolean
     dedup_sec: number
+    typesafe_long_context?: boolean
     max_state_chars: number
     expand_base64: boolean
     strip_reminders: boolean
@@ -360,6 +356,7 @@ export type JevInterceptConfig = {
   block_if_below: boolean
   fail_open: boolean
   dedup_sec: number
+  typesafe_long_context?: boolean
   max_state_chars: number
   expand_base64: boolean
   strip_reminders: boolean
@@ -754,11 +751,14 @@ export type VmRoutingSmbios = {
 
 export type VmDefaultPlatform = 'anthropic' | 'openai'
 export type VmDefaultDataplane = 'wrap' | 'crag'
+/** 槽位模拟的计算机系统；`auto` 按槽位 3-OS 抽签落到三者之一。 */
+export type ComputerOsOption = 'macos' | 'linux' | 'windows' | 'auto'
 
 export type VmRoutingConfig = {
   default_platform: VmDefaultPlatform
   default_dataplane: VmDefaultDataplane
   default_runtime: RuntimeType
+  default_computer_os?: ComputerOsOption
   default_kernel: string
   default_region: string
   default_locale: string
@@ -794,9 +794,9 @@ export type CodexRoutingPoolConfig = {
   strategy?: PoolStrategy | null
 }
 
-/** `routing.gemini.pool`：Gemini 账号池并发、超时与 `agy /usage` 额度轮询配置。 */
+/** `routing.gemini.pool`：Gemini 账号池调度策略（null / 缺省回退全局 `routing.pool.strategy`）、并发、超时与 `agy /usage` 额度轮询配置。 */
 export type GeminiRoutingPoolConfig = {
-  strategy?: PoolStrategy | 'round_robin'
+  strategy?: PoolStrategy | 'round_robin' | null
   accounts_per_daemon?: number
   daemon_fault_isolation?: boolean
   max_concurrency_per_account?: number

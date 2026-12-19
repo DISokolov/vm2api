@@ -243,6 +243,7 @@ fn live_access_ttl_ms(vm: &Value, worker: Option<&Value>, expires_at: Option<&Va
         expires_at,
         at(worker, "expires_at"),
         path(Some(vm), &["claude", "expires_at"]),
+        path(Some(vm), &["codex", "expires_at"]),
         vm.get("expires_at"),
     ] {
         let ms = expires_at_to_ms_num(v);
@@ -257,6 +258,7 @@ fn current_refresh_error<'a>(vm: &'a Value, refresh_error: Option<&'a Value>) ->
     let v = or(&[
         refresh_error,
         path(Some(vm), &["claude", "refresh_error"]),
+        path(Some(vm), &["codex", "refresh_error"]),
         vm.get("refresh_error"),
     ]);
     if truthy(v) { v } else { None }
@@ -272,6 +274,7 @@ fn is_access_expired_everywhere(
         expires_at,
         at(worker, "expires_at"),
         path(Some(vm), &["claude", "expires_at"]),
+        path(Some(vm), &["codex", "expires_at"]),
         vm.get("expires_at"),
     ]
     .iter()
@@ -299,6 +302,7 @@ fn is_live_refreshed_access(
     }
     truthy(at(worker, "has_access"))
         || truthy(path(Some(vm), &["claude", "has_access"]))
+        || truthy(path(Some(vm), &["codex", "has_access"]))
         || truthy(vm.get("has_token"))
 }
 
@@ -368,11 +372,13 @@ fn is_credential_refresh_failed(
     let has_token_ex = truthy(vm.get("has_token"))
         || truthy(vm.get("has_access"))
         || truthy(path(Some(vm), &["claude", "has_access"]))
+        || truthy(path(Some(vm), &["codex", "has_access"]))
         || truthy(at(worker, "has_access"));
     let exp_ex = or(&[
         expires_at,
         vm.get("expires_at"),
         path(Some(vm), &["claude", "expires_at"]),
+        path(Some(vm), &["codex", "expires_at"]),
         at(worker, "expires_at"),
     ])
     .cloned();
@@ -390,6 +396,7 @@ fn is_credential_refresh_failed(
         or(&[
             refreshed_at,
             path(Some(vm), &["claude", "refreshed_at"]),
+            path(Some(vm), &["codex", "refreshed_at"]),
             vm.get("refreshed_at"),
         ])
         .filter(|v| truthy(Some(v)))
@@ -1044,6 +1051,10 @@ static RESTRICTED_SLOT: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
         ),
         (re(r"^node_offline$"), "节点离线"),
         (re(r"^kernel_faulted$"), "内核故障"),
+        // Scheduler saturation split: each `!has_free_slot()` conjunct reports its own
+        // code; name them here so the panel says why instead of a generic restriction.
+        (re(r"^kernel_busy$"), "内核会话槽已满"),
+        (re(r"^rpm_full$"), "每分钟请求数已满"),
         (re(r"^license_crag_host_over_quota$"), "宿主订阅满额"),
         (re(r"^worker_unhealthy$"), "槽服务异常"),
         (re(r"^maintenance$"), "维护中"),
@@ -1146,15 +1157,16 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
         code.as_str(),
         "seats_full"
             | "concurrency_full"
+            | "sessions_full"
+            | "rpm_full"
+            | "kernel_busy"
             | "rate_limited_429"
+            | "upstream_overloaded"
             | "quota_gate_reached"
             | "new_sessions_blocked"
             | "active_hours_rest"
     ) {
         return Some(code);
-    }
-    if code == "sessions_full" {
-        return Some("seats_full".into());
     }
     if code == "rest_period" || code.contains("active_hours") {
         return Some("active_hours_rest".into());
@@ -1167,6 +1179,9 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
     }
     if RESTRICT_QUOTA.is_match(&code) {
         return Some("quota_gate_reached".into());
+    }
+    if code.contains("overloaded") || code.contains("529") {
+        return Some("upstream_overloaded".into());
     }
     Some("rate_limited_429".into())
 }
@@ -1579,4 +1594,13 @@ pub fn project_two_state_status(triad: &Value, live: Option<&Value>) -> Value {
         "unavailable_reasons": [],
         "schedule_state": "on",
     })
+}
+
+/// Live reason code → display text for the merged two-state view. Split-aware
+/// (post-saturation-split) codes included; unknown codes pass through as-is.
+pub fn restriction_text_for(code: &str) -> String {
+    match state_of_reason(Some(&Value::String(code.to_owned()))) {
+        Some((_, _, _, t)) if !t.is_empty() => t,
+        _ => code.to_owned(),
+    }
 }

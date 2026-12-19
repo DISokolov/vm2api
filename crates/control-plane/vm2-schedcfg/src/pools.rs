@@ -58,37 +58,9 @@ fn default_system_prompt_mode_for_provider(scope: &str) -> &'static str {
     }
 }
 
-/// `normalizePoolStrategy(raw, fallback)` (pool-scheduler.mjs:61).
-pub fn normalize_pool_strategy(raw: Js<'_>, fallback: &str) -> String {
-    let v = match raw {
-        Some(Value::String(x)) => js_trim(x).to_lowercase(),
-        _ => String::new(),
-    };
-    match v.as_str() {
-        "fill" => "fill".into(),
-        "cache_first" => "cache_first".into(),
-        "balanced" | "least_inflight_swrr" | "round_robin" => "balanced".into(),
-        _ => fallback.into(),
-    }
-}
-
-/// `normalizeIntraTierStrategy(raw, fallback)` (:828).
-fn normalize_intra_tier_strategy(raw: Js<'_>, fallback: &str) -> String {
-    let v = match raw {
-        Some(Value::String(x)) => js_trim(x).to_lowercase(),
-        _ => String::new(),
-    };
-    if v == "ordered" {
-        return "ordered".into();
-    }
-    normalize_pool_strategy(Some(&s(&v)), fallback)
-}
-
-/// `normalizeCodexPoolStrategy(raw)` (protocol/codex-route.mjs:16).
-fn normalize_codex_pool_strategy(raw: Js<'_>) -> Option<String> {
-    if is_nullish(raw) || raw.and_then(Value::as_str) == Some("") {
-        return None;
-    }
+/// Canonical optional strategy parser: `fill`, `cache_first`, and `balanced` aliases return
+/// `Some(canonical)`; `null`, `""`, `"inherit"`, and unrecognized tokens return `None`.
+fn normalize_optional_pool_strategy(raw: Js<'_>) -> Option<String> {
     let v = match raw {
         Some(Value::String(x)) => js_trim(x).to_lowercase(),
         _ => String::new(),
@@ -101,9 +73,25 @@ fn normalize_codex_pool_strategy(raw: Js<'_>) -> Option<String> {
     }
 }
 
-/// `normalizeGeminiPoolStrategy(raw, fallback)` (gemini/routing-config.mjs:28).
-fn normalize_gemini_pool_strategy(raw: Js<'_>, fallback: &str) -> String {
-    normalize_pool_strategy(raw, fallback)
+/// `normalizePoolStrategy(raw, fallback)` (pool-scheduler.mjs:61).
+pub fn normalize_pool_strategy(raw: Js<'_>, fallback: &str) -> String {
+    normalize_optional_pool_strategy(raw).unwrap_or_else(|| fallback.into())
+}
+
+/// `normalizeIntraTierStrategy(raw, fallback)` (:828). `"inherit"` / `""` / `null` fall back to
+/// the caller-resolved scope strategy (`fallback`).
+fn normalize_intra_tier_strategy(raw: Js<'_>, fallback: &str) -> String {
+    let v = match raw {
+        Some(Value::String(x)) => js_trim(x).to_lowercase(),
+        _ => String::new(),
+    };
+    if v == "ordered" {
+        return "ordered".into();
+    }
+    if v.is_empty() || v == "inherit" {
+        return fallback.into();
+    }
+    normalize_pool_strategy(Some(&s(&v)), fallback)
 }
 
 /// `Boolean(Number(x))`-free reads: pool rows are already typed (`rowToPool`).
@@ -111,8 +99,8 @@ fn bool_of(v: Js<'_>) -> bool {
     truthy(v)
 }
 
-/// One DB pool (`p` = a `rowToPool` object with `members`) → `(poolCfg, downgrade)`.
-pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
+/// One DB pool (`p` = a `rowToPool` object with `members`) → pool config JSON.
+pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value {
     let pv = Some(p);
     let members: Vec<Value> = match prop(pv, "members") {
         Some(Value::Array(ms)) => ms
@@ -155,10 +143,11 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
     };
     let provider_scope = normalize_provider_scope(prop(pv, "provider_scope"));
     let main_pool = main_pool_for_provider_scope(&provider_scope);
-    let anthropic_like = main_pool == Some("anthropic") || provider_scope == "mixed";
+    let idle_first_default_enabled =
+        matches!(main_pool, Some("anthropic") | Some("google")) || provider_scope == "mixed";
     let raw_idle = coalesce(&[
         prop(pv, "unbound_idle_first_window_seconds"),
-        if anthropic_like {
+        if idle_first_default_enabled {
             prop(pool_routing, "unbound_idle_first_window_seconds")
         } else {
             None
@@ -225,7 +214,7 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
         "intra_tier_strategy".into(),
         s(&normalize_intra_tier_strategy(
             prop(pv, "intra_tier_strategy"),
-            "balanced",
+            vcfg.strategy_for_scope(&provider_scope),
         )),
     );
     let ci = |k: &str, lo: f64, hi: f64, d: f64| n(clamp_int(prop(pv, k), lo, hi, d));
@@ -270,7 +259,7 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
         "unbound_idle_first_window_seconds".into(),
         if has_idle {
             n(clamp_int(raw_idle, 0.0, 86_400.0, 300.0))
-        } else if anthropic_like {
+        } else if idle_first_default_enabled {
             n(300.0)
         } else {
             n(0.0)
@@ -343,10 +332,41 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
     Value::Object(m)
 }
 
+/// Default `failover.total_retry_deadline_ms` the gateway enforces when routing omits it or
+/// carries a non-positive / non-numeric value (`FailoverConfig::default()` keeps 120s and
+/// `resolve_with_routing` only overlays a positive number).
+const DEFAULT_TOTAL_RETRY_DEADLINE_MS: u64 = 120_000;
+
+/// Upper bound of `session_queue_timeout_ms` on user pools (panel range `1000..=300000`).
+const MAX_SESSION_QUEUE_TIMEOUT_MS: u64 = 300_000;
+
+/// `session_queue_timeout_ms` of the virtual Codex pool: never shorter than the retry budget a
+/// Codex turn carries (`failover.total_retry_deadline_ms`), so a same-session successor is not
+/// rejected at the FIFO gate while its predecessor is still inside that budget. The engine caps
+/// the gate wait by the request's own remaining deadline, so the longer pool timeout never makes
+/// a request wait past its own budget. Mirrors the gateway's reading of the setting (a positive
+/// JSON number wins, anything else keeps the 120s default) instead of JS `Number()` coercion.
+fn codex_session_queue_timeout_ms(routing: &Value) -> u64 {
+    let configured = routing
+        .get("failover")
+        .and_then(|failover| failover.get("total_retry_deadline_ms"))
+        .and_then(|v| {
+            v.as_u64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && *f <= u64::MAX as f64)
+                    .map(|f| f.round() as u64)
+            })
+        })
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_TOTAL_RETRY_DEADLINE_MS);
+    configured.clamp(60_000, MAX_SESSION_QUEUE_TIMEOUT_MS)
+}
+
 /// Shared settings of the synthesized virtual pools (:3429-3513).
 pub struct VirtualCfg {
     strategy: String,
     codex_strategy: String,
+    codex_session_queue_timeout_ms: u64,
     queue_wait_ms: f64,
     codex_queue_wait_ms: f64,
     queue_max: f64,
@@ -367,12 +387,20 @@ pub struct VirtualCfg {
 }
 
 impl VirtualCfg {
+    pub fn strategy_for_scope(&self, provider_scope: &str) -> &str {
+        match provider_scope {
+            "openai" => &self.codex_strategy,
+            "google" => &self.gemini_strategy,
+            _ => &self.strategy,
+        }
+    }
+
     pub fn from_routing(routing: &Value) -> Self {
         let r = Some(routing);
         let pool = prop(r, "pool");
         let strategy = normalize_pool_strategy(prop(pool, "strategy"), "balanced");
         let codex_pool = crate::js::path(r, &["codex", "pool"]);
-        let codex_strategy = normalize_codex_pool_strategy(prop(codex_pool, "strategy"))
+        let codex_strategy = normalize_optional_pool_strategy(prop(codex_pool, "strategy"))
             .unwrap_or_else(|| strategy.clone());
         let queue_wait_ms = clamp_int(
             coalesce(&[
@@ -392,6 +420,7 @@ impl VirtualCfg {
             600_000.0,
             queue_wait_ms,
         );
+        let codex_session_queue_timeout_ms = codex_session_queue_timeout_ms(routing);
         let queue_max = clamp_int(prop(pool, "queue_max"), 1.0, 999.0, 50.0);
         let sticky = match prop(r, "sticky") {
             Some(v @ Value::Object(_)) => Some(v),
@@ -457,14 +486,8 @@ impl VirtualCfg {
             Some(v @ Value::Object(_)) => Some(v),
             _ => None,
         };
-        let explicit_strategy = prop(g_pool, "strategy")
-            .and_then(Value::as_str)
-            .is_some_and(|x| !js_trim(x).is_empty());
-        let gemini_strategy = if explicit_strategy {
-            normalize_gemini_pool_strategy(prop(g_pool, "strategy"), &strategy)
-        } else {
-            strategy.clone()
-        };
+        let gemini_strategy = normalize_optional_pool_strategy(prop(g_pool, "strategy"))
+            .unwrap_or_else(|| strategy.clone());
         let gqw = prop(g_pool, "queue_timeout_ms");
         let gemini_queue_wait_ms = if !is_nullish(gqw) && is_finite_number(gqw) {
             clamp_int(gqw, 0.0, 600_000.0, queue_wait_ms)
@@ -499,6 +522,7 @@ impl VirtualCfg {
         Self {
             strategy,
             codex_strategy,
+            codex_session_queue_timeout_ms,
             queue_wait_ms,
             codex_queue_wait_ms,
             queue_max,
@@ -514,7 +538,7 @@ impl VirtualCfg {
             gemini_sticky_ttl,
             gemini_session_sticky,
             gemini_machine_sticky,
-            gemini_idle_first: idle.unwrap_or(0.0),
+            gemini_idle_first: idle.unwrap_or(300.0),
             claude_idle_first: idle.unwrap_or(300.0),
         }
     }
@@ -605,6 +629,10 @@ impl VirtualCfg {
                     ("intra_tier_strategy", s(&self.codex_strategy)),
                     ("queue_wait_ms", n(self.codex_queue_wait_ms)),
                     ("unbound_idle_first_window_seconds", n(0.0)),
+                    (
+                        "session_queue_timeout_ms",
+                        n(self.codex_session_queue_timeout_ms as f64),
+                    ),
                 ],
             ),
             self.make(
@@ -797,6 +825,14 @@ pub fn codex_quota(routing: &Value) -> Value {
     {
         result["daily_session_limit"] = n(value);
     }
+    // Optional cap on the in-flight sum across every Codex slot sharing one upstream account.
+    // Absent / invalid = off, which keeps the snapshot byte-identical to before.
+    if let Some(value) = prop(src, "account_max_concurrency")
+        .and_then(Value::as_f64)
+        .filter(|v| v.fract() == 0.0 && (1.0..=1024.0).contains(v))
+    {
+        result["account_max_concurrency"] = n(value);
+    }
     result
 }
 
@@ -863,6 +899,9 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
             "critical_band": n(vm2_sched_helpers::panel::slots::quota::critical_band_of(raw_quota)),
             "large_cold_uncached_tokens": n(large_cold),
             "fable_requires_max": is_true(crate::js::path(r, &["pool", "fable_requires_max"])),
+            // #4492 shipped the Fable weekly gate in the scheduler policy but nothing projected
+            // it, so `fable_7d_gate` could never be turned on from routing config.
+            "fable_7d_gate": is_true(crate::js::path(r, &["pool", "fable_7d_gate"])),
             "weekly_split": { "enabled": split_enabled, "fable_share": n(fable_share) },
             "daily_session_gate": {
                 "enabled": is_true(gate.get("enabled")),
@@ -937,6 +976,30 @@ fn codex_new_session_ratio_survives_panel_normalization_and_snapshot_projection(
 }
 
 #[test]
+fn codex_account_max_concurrency_is_off_by_default_and_projected_when_set() {
+    // Unset (and invalid) = off: the key must not appear, so `CodexQuotaPolicy` keeps its
+    // serde default of 0 and behaviour is unchanged.
+    assert_eq!(
+        codex_quota(&json!({"codex":{"quota":{}}})).get("account_max_concurrency"),
+        None
+    );
+    for bad in [json!(0), json!(1025), json!(1.5), json!("3"), json!(null)] {
+        assert_eq!(
+            codex_quota(&json!({"codex":{"quota":{"account_max_concurrency": bad}}}))
+                .get("account_max_concurrency"),
+            None,
+            "invalid value must stay off: {bad}"
+        );
+    }
+    assert_eq!(
+        codex_quota(&json!({"codex":{"quota":{"account_max_concurrency": 6}}}))
+            .get("account_max_concurrency")
+            .and_then(Value::as_u64),
+        Some(6)
+    );
+}
+
+#[test]
 fn codex_daily_session_limit_survives_panel_normalization_and_snapshot_projection() {
     use vm2_sched_helpers::panel::slots::summary::normalize_openai_quota_policy;
     for (input, expected) in [
@@ -949,4 +1012,273 @@ fn codex_daily_session_limit_survives_panel_normalization_and_snapshot_projectio
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("daily_session_limit"), expected.as_ref());
     }
+}
+
+#[test]
+fn gemini_pools_and_virtual_gemini_default_unbound_idle_first_to_300_and_allow_override() {
+    let default_vcfg = VirtualCfg::from_routing(&json!({}));
+    let default_db_pool = map_db_pool(
+        &json!({
+            "id": "pool_gem_default",
+            "provider_scope": "google",
+            "enabled": true,
+            "members": [],
+        }),
+        None,
+        &default_vcfg,
+    );
+    assert_eq!(
+        default_db_pool.get("unbound_idle_first_window_seconds"),
+        Some(&json!(300))
+    );
+
+    let inherited_pool_routing = json!({ "unbound_idle_first_window_seconds": 180 });
+    let inherited_vcfg = VirtualCfg::from_routing(&json!({ "pool": inherited_pool_routing }));
+    let inherited_db_pool = map_db_pool(
+        &json!({
+            "id": "pool_gem_inherit",
+            "provider_scope": "google",
+            "enabled": true,
+            "members": [],
+        }),
+        Some(&inherited_pool_routing),
+        &inherited_vcfg,
+    );
+    assert_eq!(
+        inherited_db_pool.get("unbound_idle_first_window_seconds"),
+        Some(&json!(180))
+    );
+
+    let zero_pool_routing = json!({ "unbound_idle_first_window_seconds": 300 });
+    let zero_vcfg = VirtualCfg::from_routing(&json!({ "pool": zero_pool_routing }));
+    let explicit_zero_pool = map_db_pool(
+        &json!({
+            "id": "pool_gem_zero",
+            "provider_scope": "google",
+            "enabled": true,
+            "unbound_idle_first_window_seconds": 0,
+            "members": [],
+        }),
+        Some(&zero_pool_routing),
+        &zero_vcfg,
+    );
+    assert_eq!(
+        explicit_zero_pool.get("unbound_idle_first_window_seconds"),
+        Some(&json!(0))
+    );
+
+    let default_virtual =
+        VirtualCfg::from_routing(&json!({})).virtual_pools(vec![], vec![], vec![], vec![]);
+    let vg = default_virtual
+        .iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(VIRTUAL_GEMINI))
+        .expect("__virtual_gemini__ must exist");
+    assert_eq!(
+        vg.get("unbound_idle_first_window_seconds"),
+        Some(&json!(300))
+    );
+
+    let custom_virtual = VirtualCfg::from_routing(&json!({
+        "pool": { "unbound_idle_first_window_seconds": 0 }
+    }))
+    .virtual_pools(vec![], vec![], vec![], vec![]);
+    let vg_zero = custom_virtual
+        .iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(VIRTUAL_GEMINI))
+        .expect("__virtual_gemini__ must exist");
+    assert_eq!(
+        vg_zero.get("unbound_idle_first_window_seconds"),
+        Some(&json!(0))
+    );
+}
+
+#[test]
+fn virtual_codex_session_queue_timeout_is_never_shorter_than_the_retry_deadline() {
+    for (routing, expected) in [
+        (json!({}), 120_000),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 120_000 } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 180_000 } }),
+            180_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 45_000 } }),
+            60_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 0 } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": -1 } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": "30000" } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": null } }),
+            120_000,
+        ),
+        (json!({ "failover": null }), 120_000),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 119_999.6 } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 600_000 } }),
+            300_000,
+        ),
+    ] {
+        let pools =
+            VirtualCfg::from_routing(&routing).virtual_pools(vec![], vec![], vec![], vec![]);
+        let codex = pools
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(VIRTUAL_CODEX))
+            .expect("__virtual_codex__ must exist");
+        assert_eq!(
+            codex
+                .get("session_queue_timeout_ms")
+                .and_then(Value::as_u64),
+            Some(expected),
+            "routing {routing}"
+        );
+        let decoded: scheduler_proto::PoolConfig =
+            serde_json::from_value(codex.clone()).expect("virtual codex pool must decode");
+        assert_eq!(
+            decoded.session_queue_timeout_ms, expected,
+            "routing {routing}"
+        );
+        for other in [VIRTUAL_CLAUDE, VIRTUAL_GEMINI, VIRTUAL_API, VIRTUAL_ALL] {
+            let pool = pools
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(other))
+                .expect("virtual pool must exist");
+            assert_eq!(
+                pool.get("session_queue_timeout_ms").and_then(Value::as_u64),
+                Some(60_000),
+                "{other} must keep the 60s default (routing {routing})"
+            );
+        }
+    }
+}
+
+#[test]
+fn fable_7d_gate_is_off_by_default_and_projected_when_set() {
+    // #4492 shipped the gate in the scheduler policy; the projection has to carry it or the
+    // routing switch can never turn it on. Unset or non-boolean stays off.
+    let off = anthropic_quota_policy(&json!({}), None);
+    assert_eq!(off.pointer("/quota/fable_7d_gate"), Some(&json!(false)));
+    let on = anthropic_quota_policy(&json!({"pool": {"fable_7d_gate": true}}), None);
+    assert_eq!(on.pointer("/quota/fable_7d_gate"), Some(&json!(true)));
+    for bad in [json!("true"), json!(1), json!(null)] {
+        let projected = anthropic_quota_policy(&json!({"pool": {"fable_7d_gate": bad}}), None);
+        assert_eq!(
+            projected.pointer("/quota/fable_7d_gate"),
+            Some(&json!(false)),
+            "non-boolean value must stay off: {bad}"
+        );
+    }
+}
+
+#[test]
+fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance() {
+    // Global = cache_first, Codex = fill override, Gemini = null (inherits global).
+    let routing = json!({
+        "pool": { "strategy": "cache_first" },
+        "codex": { "pool": { "strategy": "fill" } },
+        "gemini": { "pool": { "strategy": null } },
+    });
+    let vcfg = VirtualCfg::from_routing(&routing);
+    let vps = vcfg.virtual_pools(vec![], vec![], vec![], vec![]);
+    let strat_of = |pools: &[Value], id: &str| -> String {
+        pools
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
+            .and_then(|p| p.get("intra_tier_strategy"))
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(strat_of(&vps, VIRTUAL_CLAUDE), "cache_first");
+    assert_eq!(strat_of(&vps, VIRTUAL_CODEX), "fill");
+    assert_eq!(strat_of(&vps, VIRTUAL_GEMINI), "cache_first");
+    assert_eq!(strat_of(&vps, VIRTUAL_API), "cache_first");
+    assert_eq!(strat_of(&vps, VIRTUAL_ALL), "cache_first");
+
+    // DB pools with "inherit", null, or "" resolve by provider_scope.
+    for (scope, expected) in [
+        ("anthropic", "cache_first"),
+        ("openai", "fill"),
+        ("google", "cache_first"),
+        ("api", "cache_first"),
+        ("mixed", "cache_first"),
+    ] {
+        for raw_strat in [json!("inherit"), json!("INHERIT"), json!(null), json!("")] {
+            let mapped = map_db_pool(
+                &json!({
+                    "id": format!("pool_{scope}"),
+                    "provider_scope": scope,
+                    "intra_tier_strategy": raw_strat,
+                    "members": [],
+                }),
+                routing.get("pool"),
+                &vcfg,
+            );
+            assert_eq!(
+                mapped.get("intra_tier_strategy").and_then(Value::as_str),
+                Some(expected),
+                "scope={scope} raw_strat={raw_strat}"
+            );
+        }
+    }
+
+    // Explicit DB pool strategies stay unchanged regardless of global/provider overrides.
+    for (raw, expected) in [
+        ("balanced", "balanced"),
+        ("least_inflight_swrr", "balanced"),
+        ("fill", "fill"),
+        ("cache_first", "cache_first"),
+        ("ordered", "ordered"),
+    ] {
+        let mapped = map_db_pool(
+            &json!({
+                "id": "pool_explicit",
+                "provider_scope": "anthropic",
+                "intra_tier_strategy": raw,
+                "members": [],
+            }),
+            routing.get("pool"),
+            &vcfg,
+        );
+        assert_eq!(
+            mapped.get("intra_tier_strategy").and_then(Value::as_str),
+            Some(expected),
+            "explicit raw={raw}"
+        );
+    }
+
+    // Explicit gemini override + codex null fallback back to global fill.
+    let routing_gem_override = json!({
+        "pool": { "strategy": "fill" },
+        "codex": { "pool": { "strategy": null } },
+        "gemini": { "pool": { "strategy": "cache_first" } },
+    });
+    let vcfg2 = VirtualCfg::from_routing(&routing_gem_override);
+    let mapped_oai = map_db_pool(
+        &json!({ "id": "p_oai", "provider_scope": "openai", "intra_tier_strategy": "inherit", "members": [] }),
+        routing_gem_override.get("pool"),
+        &vcfg2,
+    );
+    let mapped_gem = map_db_pool(
+        &json!({ "id": "p_gem", "provider_scope": "google", "intra_tier_strategy": "inherit", "members": [] }),
+        routing_gem_override.get("pool"),
+        &vcfg2,
+    );
+    assert_eq!(mapped_oai["intra_tier_strategy"], json!("fill"));
+    assert_eq!(mapped_gem["intra_tier_strategy"], json!("cache_first"));
 }

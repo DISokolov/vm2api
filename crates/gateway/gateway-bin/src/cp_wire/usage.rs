@@ -18,11 +18,69 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cp_wire::p6r::{OauthIngestOpts, P6Runtime};
+use compact_str::CompactString;
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
 use vm2_oauth::probe_one::{ActiveUsageQuery, ProbeHost};
 use vm2_oauth::usage_cache::{FetchMeta, UsageCache};
 use vm2_oauth::usage_monitor::{UsageMonitorHost, UsageProbeMonitor};
 use vm2_oauth::usage_probe::{ProbeExec, UsagePorts};
 use vm2_sched_helpers::dataplane::uds::{KernelClient, TransportError, token_headers};
+
+/// Push a hard official-quota admission fact into the scheduler engine as a `DataPlane`
+/// telemetry batch: the official `/usage` probe observed rejected/100% on 5h/7d while no newer
+/// traffic header sample exists. The existing quota gates (`anthropic_quota_gate`) then
+/// exclude the node until its reset timestamp. This closes the loop where a slot's probe says
+/// 100% but no fresh passive `anthropic-ratelimit-unified-*` sample arrives: an idle slot, or a
+/// `wrap` 429 whose kernel error response carries none (successful `wrap` responses deliver
+/// them in-stream as `event: response_headers`, #4590). Pure glue over
+/// [`vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission`].
+pub fn push_official_quota_admission(
+    engine: &SchedulerEngine,
+    account: Option<&Map<String, Value>>,
+) {
+    let Some(acc) = account else { return };
+    // The node key is the slot (`claude_vm:<vm_id>`), not the account UUID the row is
+    // usually keyed by. The binding, not the ingest id, owns the node. Accounts without
+    // `claude.account_uuid` are keyed by the slot id itself and their row is created with
+    // `vm_id: null` (`ensure(id, None, None)`): fall back to that id; the configured-node
+    // check below still rejects anything that is not a live slot.
+    let non_empty = |k: &str| acc.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let Some(vm_id) = non_empty("vm_id").or_else(|| non_empty("account_id")) else {
+        return;
+    };
+    // The node must be configured in the current snapshot: an unregistered key would be
+    // silently dropped by the scheduler anyway, and checking here keeps a rebind race
+    // from pushing the fact onto a node the account no longer backs.
+    let node_key = CompactString::from(format!("claude_vm:{vm_id}"));
+    if !engine.node_configured(&node_key) {
+        return;
+    }
+    let now_ms = now_ms() as u64;
+    let Some(facts) = vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission(
+        acc.get("unified"),
+        now_ms,
+    ) else {
+        return;
+    };
+    let update = NodeTelemetryUpdate {
+        node_key,
+        quota_util_5h_pct: facts.util_5h_pct,
+        quota_util_7d_pct: facts.util_7d_pct,
+        quota_reset_5h_at_ms: facts.reset_5h_at_ms.map(Some),
+        quota_reset_7d_at_ms: facts.reset_7d_at_ms.map(Some),
+        quota_official_probe: Some(true),
+        ..Default::default()
+    };
+    let source = TelemetrySource::DataPlane;
+    let _ = engine.update_telemetry_from(
+        source,
+        TelemetryBatchRequest {
+            source,
+            nodes: vec![update],
+        },
+    );
+}
 
 fn now_ms() -> i64 {
     vm2_jscompat::time::now_millis() as i64
@@ -48,7 +106,10 @@ impl Usage {
             client: KernelClient::default(),
             crs_mock: rt.crs_mock_flag(),
         });
-        let host = Arc::new(ProbeHostImpl { rt });
+        let host = Arc::new(ProbeHostImpl {
+            rt,
+            codex_quota: std::sync::OnceLock::new(),
+        });
         Arc::new(Self {
             cache: Arc::new(UsageCache::production()),
             active: Arc::new(ActiveUsageQuery::default()),
@@ -347,11 +408,41 @@ impl UsagePorts for ProbePorts {
 
 // ------------------------------------------------------------------------------------------- host
 
+/// `queryOpenaiQuota({ vmId, rotate: true, ... })` for `buildProbeOne`'s GPT branch: the panel's
+/// `openai-quota/refresh` hop (`cp_routes::vm_codex::query_openai_quota_for_slot`), bound once
+/// the routes state exists.
+pub type CodexQuotaQuery = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct ProbeHostImpl {
     pub rt: Arc<P6Runtime>,
+    pub codex_quota: std::sync::OnceLock<CodexQuotaQuery>,
 }
 
 impl ProbeHostImpl {
+    fn with_account_activity(&self, id: &str, opts: OauthIngestOpts) -> OauthIngestOpts {
+        let account = self.rt.accounts.quota.account(id);
+        let vm_id = account
+            .as_ref()
+            .and_then(|a| a.get("vm_id"))
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        opts.with_activity(&self.rt.engine, vm_id, id)
+    }
+
+    /// `onWindowUpdate(acc)`: a probe wrote the account's windows; refresh the panel feed.
+    fn notify_window(&self, id: &str, saved: Option<&Map<String, Value>>) {
+        let vm_id = saved
+            .and_then(|a| a.get("vm_id"))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(id);
+        self.rt.notify_quota_window(vm_id, id);
+    }
+
     fn record(&self, id: &str) -> Option<Value> {
         self.rt.slots.vm_store.read(id).ok().flatten().map(|o| {
             vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(o))
@@ -399,7 +490,15 @@ impl ProbeHost for ProbeHostImpl {
     }
 
     fn account(&self, id: &str) -> Option<Value> {
-        self.rt.accounts.get(id).map(Value::Object)
+        let mut acc = self.rt.accounts.get(id)?;
+        if let Some(vm) = acc.get("vm_id").and_then(Value::as_str) {
+            let samples = self
+                .rt
+                .engine
+                .node_quota_samples(&format!("claude_vm:{vm}"), id);
+            super::p6r::merge_passive_windows(&mut acc, samples, now_ms() as f64);
+        }
+        Some(Value::Object(acc))
     }
 
     fn ensure_account(
@@ -428,18 +527,24 @@ impl ProbeHost for ProbeHostImpl {
         let opts = OauthIngestOpts {
             started_at: meta.and_then(|m| m.started_at).map(|s| json!(s)),
             reset_generations: meta.and_then(|m| m.reset_generations.clone()),
-            inflight: f64::from(self.rt.engine.node_inflight(&format!("claude_vm:{id}"))),
             ..Default::default()
         };
         if self.rt.accounts.quota.account(id).is_none() {
             let row = self.rt.accounts.ensure(id, None, None);
             self.rt.accounts.quota.load(row);
         }
-        let _ = self
+        let opts = self.with_account_activity(id, opts);
+        let saved = self
             .rt
             .accounts
             .quota
-            .ingest_oauth_usage(id, result, &opts, now_ms() as f64);
+            .ingest_oauth_usage(id, result, &opts, now_ms() as f64)
+            .map(|(saved, _)| saved);
+        // The probe's official windows are now persisted: surface a hard rejected/100%
+        // reading to the scheduler so the quota gate stops dispatching until the reset.
+        // Fail-closed: no push for healthy readings (the gate releases at the reset).
+        push_official_quota_admission(&self.rt.engine, saved.as_ref());
+        self.notify_window(id, saved.as_ref());
     }
 
     fn ingest_active(
@@ -463,11 +568,16 @@ impl ProbeHost for ProbeHostImpl {
             let row = self.rt.accounts.ensure(id, None, None);
             self.rt.accounts.quota.load(row);
         }
+        let opts = self.with_account_activity(id, opts);
         self.rt
             .accounts
             .quota
             .ingest_oauth_usage(id, result, &opts, now_ms() as f64)
-            .map(|(_, o)| o.calibration)
+            .map(|(saved, o)| {
+                push_official_quota_admission(&self.rt.engine, Some(&saved));
+                self.notify_window(id, Some(&saved));
+                o.calibration
+            })
             .filter(|c| !c.is_null())
     }
 
@@ -778,6 +888,30 @@ impl ProbeHost for ProbeHostImpl {
     fn now_ms(&self) -> i64 {
         now_ms()
     }
+
+    fn is_codex_vm(&self, vm: &Value) -> bool {
+        vm2_schedcfg::codex::is_codex_vm(vm)
+    }
+
+    async fn query_openai_quota(&self, id: &str) -> Value {
+        match self.codex_quota.get() {
+            Some(q) => q(id.to_owned()).await,
+            None => json!({
+                "ok": false,
+                "status": 503,
+                "error": "openai_quota_unwired",
+                "message": "GPT quota probe not attached",
+            }),
+        }
+    }
+
+    fn record_last_probe(&self, id: &str, probe: &Value) {
+        if self.rt.accounts.quota.account(id).is_none() {
+            let row = self.rt.accounts.ensure(id, None, None);
+            self.rt.accounts.quota.load(row);
+        }
+        self.rt.accounts.quota.record_last_probe(id, probe);
+    }
 }
 
 // ------------------------------------------------------------------------------------------- monitor
@@ -788,25 +922,39 @@ struct MonitorHost {
 
 #[async_trait]
 impl UsageMonitorHost for MonitorHost {
-    fn list_vms(&self) -> Vec<Value> {
+    async fn list_vms(&self) -> Vec<Value> {
         let Some(u) = self.usage.upgrade() else {
             return Vec::new();
         };
-        u.host
-            .rt
-            .slots
-            .records()
-            .iter()
-            .map(|o| {
-                vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
-                    o.clone(),
-                ))
-            })
-            .collect()
+        let root = &u.host.rt.slots.project_root;
+        let runtime_repo = u.host.rt.store.codex_slot_runtime();
+        let now = now_ms() as f64;
+        let mut out = Vec::new();
+        for o in u.host.rt.slots.records() {
+            let vm = vm2_slot::json_bridge::to_serde(
+                &vm2_slot::jscompat_local::json::JsValue::Object(o),
+            );
+            let runtime = if vm2_schedcfg::codex::is_codex_vm(&vm) {
+                let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
+                runtime_repo
+                    .get(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| serde_json::to_value(rec).ok())
+            } else {
+                None
+            };
+            out.push(monitor_slot_view(root, vm, runtime.as_ref(), now));
+        }
+        out
     }
 
     fn account_for_vm(&self, vm: &Value) -> Option<Value> {
         let u = self.usage.upgrade()?;
+        if vm2_schedcfg::codex::is_codex_vm(vm) {
+            return Some(codex_account_for_usage_probe(vm, now_ms() as f64));
+        }
         for k in [
             vm.get("claude").and_then(|c| c.get("account_uuid")),
             vm.get("account_uuid"),
@@ -833,6 +981,11 @@ impl UsageMonitorHost for MonitorHost {
             return false;
         };
         let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+        if vm2_schedcfg::codex::is_codex_vm(vm) {
+            // `hasLiveStickyForNode('codex_vm:<id>')`: a pinned Codex slot burns its windows
+            // mid-window, so it needs the same `stale_sec` coverage Claude slots get.
+            return u.host.rt.codex_sticky_active(id);
+        }
         let acct = account
             .and_then(|a| a.get("account_id"))
             .or_else(|| vm.get("claude").and_then(|c| c.get("account_uuid")))
@@ -852,7 +1005,259 @@ impl UsageMonitorHost for MonitorHost {
     }
 
     fn ipv6_enabled(&self) -> bool {
-        false
+        self.usage.upgrade().is_some_and(|u| {
+            crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&u.host.rt.slots.proxies))
+        })
+    }
+}
+
+/// The slot as the usage-probe monitor's `listVms` sees it (`summarizeVm`, vm-registry.mjs:171):
+/// a Codex record is overlaid with its `codex_slot_runtime` row first (`mergeVmRuntime`), then
+/// gets its credential presence.
+fn monitor_slot_view(
+    project_root: &std::path::Path,
+    vm: Value,
+    runtime: Option<&Value>,
+    now: f64,
+) -> Value {
+    let mut vm = if vm2_schedcfg::codex::is_codex_vm(&vm) {
+        vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, runtime, now)
+    } else {
+        vm
+    };
+    codex_target_presence(project_root, &mut vm);
+    vm
+}
+
+/// `summarizeVm(vm).has_token` / `has_refresh` for a Codex record (the monitor's `listVms` reads
+/// summaries; a raw Codex record keeps its tokens in `codex-credentials.json`, so without this
+/// `isUsageProbeTarget` never selects a GPT slot).
+fn codex_target_presence(project_root: &std::path::Path, vm: &mut Value) {
+    if !vm2_schedcfg::codex::is_codex_vm(vm) {
+        return;
+    }
+    let (has_token, has_refresh) =
+        crate::cp_routes::vm_codex::codex_credential_presence(project_root, vm);
+    if let Some(m) = vm.as_object_mut() {
+        m.insert("has_token".into(), json!(has_token));
+        m.insert("has_refresh".into(), json!(has_refresh));
+    }
+}
+
+/// server.mjs `accountForVm` Codex branch: `{ vm_id, unified: codexUnifiedForUsageProbe(
+/// vm.codex_usage) }` (the summary's `codex_usage` is `buildCodexUsageView(extra || usage)`).
+fn codex_account_for_usage_probe(vm: &Value, now: f64) -> Value {
+    let codex = vm.get("codex");
+    let extra = codex
+        .and_then(|c| c.get("extra"))
+        .filter(|e| e.as_object().is_some_and(|m| !m.is_empty()));
+    let source = extra.or_else(|| codex.and_then(|c| c.get("usage")));
+    json!({
+        "vm_id": vm.get("id").cloned().unwrap_or(Value::Null),
+        "unified": vm2_schedcfg::codex::codex_unified_for_usage_probe(source, now),
+    })
+}
+
+#[cfg(test)]
+mod codex_monitor_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn codex_account_projects_reset_boundaries_and_sample_clock() {
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "codex": { "extra": {
+                "codex_usage_updated_at": "2027-01-15T04:00:00.000Z",
+                "codex_primary_used_percent": 37, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T06:00:00.000Z",
+                "codex_secondary_used_percent": 12, "codex_secondary_window_minutes": 10080,
+                "codex_secondary_reset_at": "2027-01-18T00:00:00.000Z",
+            } },
+        });
+        let acc = codex_account_for_usage_probe(&vm, NOW as f64);
+        assert_eq!(acc["vm_id"], json!("vm-cx"));
+        let u = &acc["unified"];
+        assert_eq!(
+            u["headers"]["sampled_at"],
+            json!("2027-01-15T04:00:00.000Z")
+        );
+        assert_eq!(
+            u["headers"]["5h"]["reset"],
+            json!("2027-01-15T06:00:00.000Z")
+        );
+        assert_eq!(
+            u["headers"]["7d"]["reset"],
+            json!("2027-01-18T00:00:00.000Z")
+        );
+        assert_eq!(u["last_probe"]["at"], json!("2027-01-15T04:00:00.000Z"));
+    }
+
+    #[test]
+    fn codex_slot_with_credentials_file_is_a_usage_probe_target() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-target-{}", std::process::id()));
+        let slot = dir.join("vms").join("vm-cx");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"a","refresh_token":"r"}]}"#,
+        )
+        .unwrap();
+        let mut vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "codex": {},
+        });
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(&vm, false));
+        codex_target_presence(&dir, &mut vm);
+        assert_eq!(vm["has_token"], json!(true));
+        assert!(vm2_oauth::usage_monitor::is_usage_probe_target(&vm, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The data plane records a dead grant on the `codex_slot_runtime` row only (vm.json keeps
+    /// no `refresh_error`): the monitor's view merges the row, so the revoked slot stops being a
+    /// usage-probe target like Node's `summarizeVm(mergeVmRuntime(vm))`.
+    #[test]
+    fn codex_slot_revoked_on_its_runtime_row_is_not_a_usage_probe_target() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-revoked-{}", std::process::id()));
+        let slot = dir.join("vms").join("vm-cx");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"a","refresh_token":"r"}]}"#,
+        )
+        .unwrap();
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "codex": {},
+        });
+        let runtime = json!({
+            "vm_id": "vm-cx",
+            "extra": {},
+            "refresh_error": "oauth_revoked",
+            "refresh_error_at": "2027-01-15T04:00:00.000Z",
+        });
+
+        let view = monitor_slot_view(&dir, vm, Some(&runtime), NOW as f64);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(view["refresh_error"], json!("oauth_revoked"));
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(
+            &view, false
+        ));
+    }
+
+    /// A healthy runtime row (the shape `codex_slot_runtime().get` decodes to) keeps the slot a
+    /// usage-probe target: merging the row must not drop what `isUsageProbeTarget` reads.
+    #[test]
+    fn codex_slot_with_a_healthy_runtime_row_stays_a_usage_probe_target() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-healthy-{}", std::process::id()));
+        let slot = dir.join("vms").join("vm-cx");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"a","refresh_token":"r"}]}"#,
+        )
+        .unwrap();
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "codex": { "chatgpt_account_id": "acct-cx" },
+        });
+        let runtime = serde_json::to_value(
+            vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+                vm_id: "vm-cx".into(),
+                extra: json!({
+                    "codex_usage_updated_at": "2027-01-15T03:30:00.000Z",
+                    "codex_primary_used_percent": 40, "codex_primary_window_minutes": 300,
+                    "codex_primary_reset_at": "2027-01-15T08:30:00.000Z",
+                }),
+                usage_updated_at: Some("2027-01-15T03:30:00.000Z".into()),
+                updated_at: "2027-01-15T03:30:00.000Z".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let view = monitor_slot_view(&dir, vm, Some(&runtime), NOW as f64);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            vm2_oauth::usage_monitor::is_usage_probe_target(&view, false),
+            "{view}"
+        );
+    }
+
+    /// A newer reading on the runtime row (passive traffic) is what the monitor's due check
+    /// reads, not the stale vm.json extra.
+    #[test]
+    fn codex_monitor_view_reads_the_newer_runtime_reading() {
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "codex": { "extra": {
+                "codex_usage_updated_at": "2027-01-15T00:00:00.000Z",
+                "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T03:00:00.000Z",
+            } },
+        });
+        let runtime = json!({
+            "vm_id": "vm-cx",
+            "usage_updated_at": "2027-01-15T03:30:00.000Z",
+            "extra": {
+                "codex_usage_updated_at": "2027-01-15T03:30:00.000Z",
+                "codex_primary_used_percent": 4, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T08:30:00.000Z",
+            },
+        });
+        let now = vm2_oauth::js::date_parse("2027-01-15T04:00:00.000Z").unwrap() as f64;
+        let view = monitor_slot_view(
+            std::path::Path::new("/nonexistent"),
+            vm,
+            Some(&runtime),
+            now,
+        );
+        let acc = codex_account_for_usage_probe(&view, now);
+        assert_eq!(
+            acc["unified"]["headers"]["5h"]["reset"],
+            json!("2027-01-15T08:30:00.000Z")
+        );
+    }
+
+    #[test]
+    fn codex_slot_past_its_5h_reset_is_due_for_a_probe() {
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "codex": { "extra": {
+                "codex_usage_updated_at": "2027-01-15T00:00:00.000Z",
+                "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T03:00:00.000Z",
+                "codex_secondary_used_percent": 12, "codex_secondary_window_minutes": 10080,
+                "codex_secondary_reset_at": "2027-01-18T00:00:00.000Z",
+            } },
+        });
+        let now = vm2_oauth::js::date_parse("2027-01-15T04:00:00.000Z").unwrap() as f64;
+        let acc = codex_account_for_usage_probe(&vm, now);
+        let (due, reason) = vm2_oauth::usage_monitor::is_usage_probe_due(
+            &acc,
+            now,
+            Some(300_000.0),
+            false,
+            Some(&vm),
+        );
+        assert!(due, "{reason}");
+        assert_eq!(reason, "extra_window_elapsed");
     }
 }
 
@@ -939,5 +1344,159 @@ impl vm2_oauth::reset_redeem::ResetHost for ResetPorts {
 
     fn now_ms(&self) -> i64 {
         now_ms()
+    }
+}
+
+#[cfg(test)]
+mod official_admission_push_tests {
+    use super::*;
+
+    fn boot_engine_with_node(node_key: &str, account: &str) -> SchedulerEngine {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-official-push-test"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: scheduler_proto::ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![scheduler_proto::BackendNodeConfig {
+                    node_key: CompactString::from(node_key),
+                    node_type: scheduler_proto::NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-test"),
+                    provider: scheduler_proto::Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+                    weight_tier: 8,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: scheduler_proto::NodeCapacityConfig {
+                        max_concurrency: 2,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: Some(CompactString::from(account)),
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![scheduler_proto::PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![scheduler_proto::PoolMemberConfig {
+                        node_key: CompactString::from(node_key),
+                        node_type: scheduler_proto::NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-test"),
+                        enabled: true,
+                        member_role: scheduler_proto::MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        engine
+    }
+
+    /// The ingest-side bridge is real glue: a persisted rejected probe row must reach the
+    /// engine as a `DataPlane` batch, install the 100% reading on the node keyed by the
+    /// row's `vm_id` binding (not the account UUID), and stay out of the passive sample
+    /// cache (a probe sample would merge back into `unified.headers` and suppress the
+    /// probe itself on every later round).
+    #[test]
+    fn push_official_quota_admission_installs_blocked_reading() {
+        let node_key = "claude_vm:vm-test";
+        let engine = boot_engine_with_node(node_key, "acct-push");
+        let future_reset_ms = engine.now_ms() + 3_600_000;
+        let reset_iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
+        let unified = json!({
+            "official": { "5h": { "utilization": 1.0, "reset": reset_iso, "status": "rejected" } },
+            "quota_observed_at": { "official": { "5h": reset_iso } },
+        });
+        // Row keyed by the account UUID, carrying the slot binding: production shape.
+        let account = json!({
+            "id": "acc-uuid-1",
+            "vm_id": "vm-test",
+            "unified": unified,
+        });
+        let account = account.as_object().cloned().unwrap();
+        push_official_quota_admission(&engine, Some(&account));
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == node_key)
+            .expect("node present");
+        assert_eq!(
+            node.quota_util_5h_pct, 100.0,
+            "blocked official probe must install the 100% reading"
+        );
+        assert!(
+            engine
+                .node_quota_samples(node_key, "acct-push")
+                .iter()
+                .all(Option::is_none),
+            "official probe must not enter the passive quota sample cache"
+        );
+    }
+
+    /// An account keyed by the slot id itself (no `account_uuid`, `vm_id: null`) still
+    /// reaches its node.
+    #[test]
+    fn push_official_quota_admission_falls_back_to_slot_keyed_account_id() {
+        let node_key = "claude_vm:vm-test";
+        let engine = boot_engine_with_node(node_key, "vm-test");
+        let future_reset_ms = engine.now_ms() + 3_600_000;
+        let reset_iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
+        let account = json!({
+            "account_id": "vm-test",
+            "vm_id": null,
+            "unified": {
+                "official": { "5h": { "utilization": 1.0, "reset": reset_iso, "status": "rejected" } },
+                "quota_observed_at": { "official": { "5h": reset_iso } },
+            },
+        });
+        let account = account.as_object().cloned().unwrap();
+        push_official_quota_admission(&engine, Some(&account));
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == node_key)
+            .expect("node present");
+        assert_eq!(node.quota_util_5h_pct, 100.0);
+    }
+
+    /// An account whose bound VM is not configured yields no telemetry and must not panic.
+    #[test]
+    fn push_official_quota_admission_skips_unconfigured_node() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let future_reset_ms = engine.now_ms() + 3_600_000;
+        let reset_iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
+        let account = json!({
+            "vm_id": "vm-ghost",
+            "unified": {
+                "official": { "5h": { "utilization": 1.0, "reset": reset_iso, "status": "rejected" } },
+                "quota_observed_at": { "official": { "5h": reset_iso } },
+            },
+        });
+        let account = account.as_object().cloned().unwrap();
+        push_official_quota_admission(&engine, Some(&account));
+        assert!(engine.live_snapshot().nodes.is_empty());
     }
 }

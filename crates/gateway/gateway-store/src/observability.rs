@@ -44,6 +44,34 @@ pub const EVIDENCE_DEFAULT_PIN_WINDOW_DAYS: u64 = 7;
 pub const EVIDENCE_DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const DAY_MS: u64 = 86_400_000;
 const MAX_PENDING_OBSERVABILITY_ITEMS: usize = 16_384;
+const MAX_PENDING_OBSERVABILITY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STAGED_SESSION_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+fn estimate_json_heap_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(s) => 24 + s.len(),
+        Value::Array(items) => {
+            24 + items
+                .iter()
+                .map(estimate_json_heap_bytes)
+                .fold(0usize, usize::saturating_add)
+        }
+        Value::Object(map) => {
+            48 + map
+                .iter()
+                .map(|(k, v)| 24 + k.len() + estimate_json_heap_bytes(v))
+                .fold(0usize, usize::saturating_add)
+        }
+    }
+}
+
+fn estimate_evidence_input_bytes(input: &EvidenceCaptureInput) -> usize {
+    estimate_json_heap_bytes(&input.inbound_body_json)
+        .saturating_add(estimate_json_heap_bytes(&input.summary_json))
+        .saturating_add(input.request_id.len())
+        .saturating_add(128)
+}
 
 /// Per-request or per-attempt additive statistics delta targeting `credential_lifecycles`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -217,9 +245,11 @@ pub trait SidebandObservabilitySink: Send + Sync {
 
 #[derive(Default)]
 struct PendingObservability {
-    lifecycle_deltas: VecDeque<CredentialLifecycleDelta>,
-    evidence_captures: VecDeque<EvidenceCaptureInput>,
-    staged_snapshots: HashMap<String, EvidenceCaptureInput>,
+    lifecycle_deltas: BTreeMap<String, CoalescedSlotDelta>,
+    evidence_captures: VecDeque<(EvidenceCaptureInput, usize)>,
+    staged_snapshots: HashMap<String, (EvidenceCaptureInput, usize)>,
+    snapshot_order: VecDeque<String>,
+    pending_evidence_bytes: usize,
 }
 
 #[derive(Default)]
@@ -238,6 +268,7 @@ pub struct GatewayObservabilityStore {
     max_body_bytes: usize,
     pin_days: u64,
     pin_window_days: u64,
+    max_pending: usize,
     pending: Mutex<PendingObservability>,
     flush_lock: AsyncMutex<()>,
     counters: ObservabilityCounters,
@@ -256,6 +287,7 @@ impl GatewayObservabilityStore {
             max_body_bytes: EVIDENCE_DEFAULT_MAX_BODY_BYTES,
             pin_days: EVIDENCE_DEFAULT_PIN_DAYS,
             pin_window_days: EVIDENCE_DEFAULT_PIN_WINDOW_DAYS,
+            max_pending: MAX_PENDING_OBSERVABILITY_ITEMS,
             pending: Mutex::new(PendingObservability::default()),
             flush_lock: AsyncMutex::new(()),
             counters: ObservabilityCounters::default(),
@@ -374,41 +406,87 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
             return;
         }
         let mut p = self.pending.lock();
-        if p.lifecycle_deltas.len() >= MAX_PENDING_OBSERVABILITY_ITEMS {
-            p.lifecycle_deltas.pop_front();
-        }
-        p.lifecycle_deltas.push_back(delta);
+        merge_raw_delta_into_map(&mut p.lifecycle_deltas, delta, self.max_pending);
     }
 
     fn record_evidence_capture(&self, input: EvidenceCaptureInput) {
+        let entry_bytes = estimate_evidence_input_bytes(&input);
         let mut p = self.pending.lock();
         if input.kind == EVIDENCE_KIND_SESSION_SNAPSHOT {
+            if entry_bytes > MAX_STAGED_SESSION_SNAPSHOT_BYTES {
+                return;
+            }
             if let Some(sess) = clean_opt_str(input.session_key.as_deref()) {
-                if !p.staged_snapshots.contains_key(&sess)
-                    && p.staged_snapshots.len() >= MAX_PENDING_OBSERVABILITY_ITEMS
-                {
-                    if let Some(evict) = p.staged_snapshots.keys().next().cloned() {
-                        p.staged_snapshots.remove(&evict);
+                if let Some((_, old_bytes)) = p.staged_snapshots.remove(&sess) {
+                    p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_sub(old_bytes);
+                    if let Some(pos) = p.snapshot_order.iter().position(|k| k == &sess) {
+                        p.snapshot_order.remove(pos);
                     }
                 }
-                p.staged_snapshots.insert(sess, input);
+                while p.staged_snapshots.len() >= self.max_pending
+                    || p.pending_evidence_bytes.saturating_add(entry_bytes)
+                        > MAX_PENDING_OBSERVABILITY_BYTES
+                {
+                    let Some(oldest) = p.snapshot_order.pop_front() else {
+                        break;
+                    };
+                    if let Some((_, old_bytes)) = p.staged_snapshots.remove(&oldest) {
+                        p.pending_evidence_bytes =
+                            p.pending_evidence_bytes.saturating_sub(old_bytes);
+                    }
+                }
+                if p.pending_evidence_bytes.saturating_add(entry_bytes)
+                    > MAX_PENDING_OBSERVABILITY_BYTES
+                {
+                    return;
+                }
+                p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_add(entry_bytes);
+                p.snapshot_order.push_back(sess.clone());
+                p.staged_snapshots.insert(sess, (input, entry_bytes));
                 return;
             }
         }
-        if p.evidence_captures.len() >= MAX_PENDING_OBSERVABILITY_ITEMS {
-            p.evidence_captures.pop_front();
+        while p.evidence_captures.len() >= self.max_pending
+            || p.pending_evidence_bytes.saturating_add(entry_bytes)
+                > MAX_PENDING_OBSERVABILITY_BYTES
+        {
+            if let Some(oldest) = p.snapshot_order.pop_front() {
+                if let Some((_, old_bytes)) = p.staged_snapshots.remove(&oldest) {
+                    p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_sub(old_bytes);
+                    continue;
+                }
+            }
+            if let Some((_, old_bytes)) = p.evidence_captures.pop_front() {
+                p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_sub(old_bytes);
+            } else {
+                break;
+            }
         }
-        p.evidence_captures.push_back(input);
+        if p.pending_evidence_bytes.saturating_add(entry_bytes) > MAX_PENDING_OBSERVABILITY_BYTES
+            && !p.evidence_captures.is_empty()
+        {
+            return;
+        }
+        p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_add(entry_bytes);
+        p.evidence_captures.push_back((input, entry_bytes));
     }
 
     async fn flush(&self) -> Result<usize, StoreError> {
         let _guard = self.flush_lock.lock().await;
-        let (deltas, captures, snapshots) = {
+        let (deltas_map, captures, snapshots) = {
             let mut p = self.pending.lock();
+            p.snapshot_order.clear();
+            p.pending_evidence_bytes = 0;
             (
                 std::mem::take(&mut p.lifecycle_deltas),
-                std::mem::take(&mut p.evidence_captures),
-                std::mem::take(&mut p.staged_snapshots),
+                std::mem::take(&mut p.evidence_captures)
+                    .into_iter()
+                    .map(|(item, _)| item)
+                    .collect::<VecDeque<_>>(),
+                std::mem::take(&mut p.staged_snapshots)
+                    .into_iter()
+                    .map(|(k, (item, _))| (k, item))
+                    .collect::<HashMap<_, _>>(),
             )
         };
 
@@ -416,9 +494,12 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         let mut first_err: Option<StoreError> = None;
 
         // 1. Flush `credential_lifecycles` additive deltas (PG18 UNNEST).
-        if !deltas.is_empty() {
-            let delta_count = deltas.len();
-            match flush_lifecycle_deltas(&self.db, deltas).await {
+        // On PG failure, restore the failed batch back into `pending.lifecycle_deltas`
+        // with additive merging (`restoreFailedBatch` parity) bounded by `max_pending`.
+        if !deltas_map.is_empty() {
+            let delta_count: usize = deltas_map.values().map(|d| d.event_count).sum();
+            let coalesced: Vec<CoalescedSlotDelta> = deltas_map.values().cloned().collect();
+            match flush_coalesced_lifecycle_deltas(&self.db, &coalesced).await {
                 Ok(()) => {
                     self.counters
                         .lifecycle_deltas_flushed
@@ -426,6 +507,12 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
                     total_processed += delta_count;
                 }
                 Err(err) => {
+                    let mut p = self.pending.lock();
+                    restore_failed_lifecycle_deltas(
+                        &mut p.lifecycle_deltas,
+                        deltas_map,
+                        self.max_pending,
+                    );
                     first_err.get_or_insert(err);
                 }
             }
@@ -573,6 +660,7 @@ struct CoalescedSlotDelta {
     duration_ms_sum: i64,
     ttft_ms_sum: i64,
     ttft_count: i64,
+    event_count: usize,
 }
 
 /// Normalize provider identifiers (`"anthropic" | "openai" | "gemini"`).
@@ -702,116 +790,180 @@ fn derive_fallback_credential_key(d: &CoalescedSlotDelta) -> String {
     format!("{}:slot:{raw_slot}", d.provider)
 }
 
-fn coalesce_lifecycle_deltas(
-    deltas: VecDeque<CredentialLifecycleDelta>,
-) -> Vec<CoalescedSlotDelta> {
-    let mut by_slot: BTreeMap<String, CoalescedSlotDelta> = BTreeMap::new();
-    for d in deltas {
-        let prov = normalize_lifecycle_provider(&d.provider, &d.slot_id);
-        let slot_id = canonical_lifecycle_slot_id(&d.slot_id, prov);
-        if slot_id.is_empty() {
-            continue;
-        }
-        let ts = if d.timestamp_iso.trim().is_empty() {
-            now_iso()
+fn merge_raw_delta_into_map(
+    by_slot: &mut BTreeMap<String, CoalescedSlotDelta>,
+    d: CredentialLifecycleDelta,
+    max_pending: usize,
+) {
+    let prov = normalize_lifecycle_provider(&d.provider, &d.slot_id);
+    let slot_id = canonical_lifecycle_slot_id(&d.slot_id, prov);
+    if slot_id.is_empty() {
+        return;
+    }
+    let ts = if d.timestamp_iso.trim().is_empty() {
+        now_iso()
+    } else {
+        d.timestamp_iso.trim().to_string()
+    };
+    let status_code = d
+        .upstream_status
+        .filter(|&s| s > 0)
+        .unwrap_or(d.http_status);
+    let (s429, s401, s403, s5xx, s529) = classify_status_buckets(status_code);
+
+    if !by_slot.contains_key(&slot_id) && by_slot.len() >= max_pending {
+        by_slot.pop_first();
+    }
+
+    let entry = by_slot
+        .entry(slot_id.clone())
+        .or_insert_with(|| CoalescedSlotDelta {
+            slot_id,
+            provider: prov.to_string(),
+            account_id: clean_opt_str(d.account_id.as_deref()),
+            credential_key: clean_opt_str(d.credential_key.as_deref()),
+            owner_user_id: clean_opt_str(d.owner_user_id.as_deref()),
+            first_used_at: None,
+            last_used_at: None,
+            updated_at: ts.clone(),
+            requests: 0,
+            success_requests: 0,
+            error_requests: 0,
+            status_429_count: 0,
+            status_401_count: 0,
+            status_403_count: 0,
+            status_5xx_count: 0,
+            status_529_count: 0,
+            attempt_errors: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_cost: 0.0,
+            actual_cost: 0.0,
+            duration_ms_sum: 0,
+            ttft_ms_sum: 0,
+            ttft_count: 0,
+            event_count: 0,
+        });
+
+    if entry.account_id.is_none() {
+        entry.account_id = clean_opt_str(d.account_id.as_deref());
+    }
+    if entry.credential_key.is_none() {
+        entry.credential_key = clean_opt_str(d.credential_key.as_deref());
+    }
+    if entry.owner_user_id.is_none() {
+        entry.owner_user_id = clean_opt_str(d.owner_user_id.as_deref());
+    }
+    if ts > entry.updated_at {
+        entry.updated_at = ts.clone();
+    }
+
+    entry.event_count = entry.event_count.saturating_add(1);
+    entry.status_429_count += s429;
+    entry.status_401_count += s401;
+    entry.status_403_count += s403;
+    entry.status_5xx_count += s5xx;
+    entry.status_529_count += s529;
+
+    if d.is_attempt_error {
+        entry.attempt_errors += 1;
+    } else {
+        entry.requests += 1;
+        if d.is_success {
+            entry.success_requests += 1;
         } else {
-            d.timestamp_iso.trim().to_string()
+            entry.error_requests += 1;
+        }
+        entry.input_tokens += d.input_tokens.max(0);
+        entry.output_tokens += d.output_tokens.max(0);
+        entry.cache_read_tokens += d.cache_read_tokens.max(0);
+        entry.cache_creation_tokens += d.cache_creation_tokens.max(0);
+        entry.total_cost += if d.total_cost.is_finite() && d.total_cost > 0.0 {
+            d.total_cost
+        } else {
+            0.0
         };
-        let status_code = d
-            .upstream_status
-            .filter(|&s| s > 0)
-            .unwrap_or(d.http_status);
-        let (s429, s401, s403, s5xx, s529) = classify_status_buckets(status_code);
-
-        let entry = by_slot
-            .entry(slot_id.clone())
-            .or_insert_with(|| CoalescedSlotDelta {
-                slot_id,
-                provider: prov.to_string(),
-                account_id: clean_opt_str(d.account_id.as_deref()),
-                credential_key: clean_opt_str(d.credential_key.as_deref()),
-                owner_user_id: clean_opt_str(d.owner_user_id.as_deref()),
-                first_used_at: None,
-                last_used_at: None,
-                updated_at: ts.clone(),
-                requests: 0,
-                success_requests: 0,
-                error_requests: 0,
-                status_429_count: 0,
-                status_401_count: 0,
-                status_403_count: 0,
-                status_5xx_count: 0,
-                status_529_count: 0,
-                attempt_errors: 0,
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                total_cost: 0.0,
-                actual_cost: 0.0,
-                duration_ms_sum: 0,
-                ttft_ms_sum: 0,
-                ttft_count: 0,
-            });
-
-        if entry.account_id.is_none() {
-            entry.account_id = clean_opt_str(d.account_id.as_deref());
-        }
-        if entry.credential_key.is_none() {
-            entry.credential_key = clean_opt_str(d.credential_key.as_deref());
-        }
-        if entry.owner_user_id.is_none() {
-            entry.owner_user_id = clean_opt_str(d.owner_user_id.as_deref());
-        }
-        if ts > entry.updated_at {
-            entry.updated_at = ts.clone();
-        }
-
-        entry.status_429_count += s429;
-        entry.status_401_count += s401;
-        entry.status_403_count += s403;
-        entry.status_5xx_count += s5xx;
-        entry.status_529_count += s529;
-
-        if d.is_attempt_error {
-            entry.attempt_errors += 1;
+        entry.actual_cost += if d.actual_cost.is_finite() && d.actual_cost > 0.0 {
+            d.actual_cost
         } else {
-            entry.requests += 1;
-            if d.is_success {
-                entry.success_requests += 1;
-            } else {
-                entry.error_requests += 1;
-            }
-            entry.input_tokens += d.input_tokens.max(0);
-            entry.output_tokens += d.output_tokens.max(0);
-            entry.cache_read_tokens += d.cache_read_tokens.max(0);
-            entry.cache_creation_tokens += d.cache_creation_tokens.max(0);
-            entry.total_cost += if d.total_cost.is_finite() && d.total_cost > 0.0 {
-                d.total_cost
-            } else {
-                0.0
-            };
-            entry.actual_cost += if d.actual_cost.is_finite() && d.actual_cost > 0.0 {
-                d.actual_cost
-            } else {
-                0.0
-            };
-            entry.duration_ms_sum += d.duration_ms.max(0);
-            if let Some(ttft) = d.first_token_ms.filter(|&t| t >= 0) {
-                entry.ttft_ms_sum += ttft;
-                entry.ttft_count += 1;
-            }
-            match &entry.first_used_at {
-                Some(cur) if ts >= *cur => {}
-                _ => entry.first_used_at = Some(ts.clone()),
-            }
-            match &entry.last_used_at {
-                Some(cur) if ts <= *cur => {}
-                _ => entry.last_used_at = Some(ts),
-            }
+            0.0
+        };
+        entry.duration_ms_sum += d.duration_ms.max(0);
+        if let Some(ttft) = d.first_token_ms.filter(|&t| t >= 0) {
+            entry.ttft_ms_sum += ttft;
+            entry.ttft_count += 1;
+        }
+        match &entry.first_used_at {
+            Some(cur) if ts >= *cur => {}
+            _ => entry.first_used_at = Some(ts.clone()),
+        }
+        match &entry.last_used_at {
+            Some(cur) if ts <= *cur => {}
+            _ => entry.last_used_at = Some(ts),
         }
     }
-    by_slot.into_values().collect()
+}
+
+fn merge_coalesced_slot_delta(target: &mut CoalescedSlotDelta, incoming: &CoalescedSlotDelta) {
+    if target.account_id.is_none() {
+        target.account_id = incoming.account_id.clone();
+    }
+    if target.credential_key.is_none() {
+        target.credential_key = incoming.credential_key.clone();
+    }
+    if target.owner_user_id.is_none() {
+        target.owner_user_id = incoming.owner_user_id.clone();
+    }
+    if incoming.updated_at > target.updated_at {
+        target.updated_at = incoming.updated_at.clone();
+    }
+    if let Some(ref ts) = incoming.first_used_at {
+        match &target.first_used_at {
+            Some(cur) if ts >= cur => {}
+            _ => target.first_used_at = Some(ts.clone()),
+        }
+    }
+    if let Some(ref ts) = incoming.last_used_at {
+        match &target.last_used_at {
+            Some(cur) if ts <= cur => {}
+            _ => target.last_used_at = Some(ts.clone()),
+        }
+    }
+    target.requests += incoming.requests;
+    target.success_requests += incoming.success_requests;
+    target.error_requests += incoming.error_requests;
+    target.status_429_count += incoming.status_429_count;
+    target.status_401_count += incoming.status_401_count;
+    target.status_403_count += incoming.status_403_count;
+    target.status_5xx_count += incoming.status_5xx_count;
+    target.status_529_count += incoming.status_529_count;
+    target.attempt_errors += incoming.attempt_errors;
+    target.input_tokens += incoming.input_tokens;
+    target.output_tokens += incoming.output_tokens;
+    target.cache_read_tokens += incoming.cache_read_tokens;
+    target.cache_creation_tokens += incoming.cache_creation_tokens;
+    target.total_cost += incoming.total_cost;
+    target.actual_cost += incoming.actual_cost;
+    target.duration_ms_sum += incoming.duration_ms_sum;
+    target.ttft_ms_sum += incoming.ttft_ms_sum;
+    target.ttft_count += incoming.ttft_count;
+    target.event_count = target.event_count.saturating_add(incoming.event_count);
+}
+
+fn restore_failed_lifecycle_deltas(
+    pending: &mut BTreeMap<String, CoalescedSlotDelta>,
+    failed: BTreeMap<String, CoalescedSlotDelta>,
+    max_pending: usize,
+) {
+    for (slot_id, failed_delta) in failed {
+        if let Some(existing) = pending.get_mut(&slot_id) {
+            merge_coalesced_slot_delta(existing, &failed_delta);
+        } else if pending.len() < max_pending {
+            pending.insert(slot_id, failed_delta);
+        }
+    }
 }
 
 fn is_missing_table_msg(msg: &str) -> bool {
@@ -819,16 +971,15 @@ fn is_missing_table_msg(msg: &str) -> bool {
     lower.contains("no such table") || lower.contains("does not exist")
 }
 
-async fn flush_lifecycle_deltas(
+async fn flush_coalesced_lifecycle_deltas(
     db: &StoreDatabase,
-    deltas: VecDeque<CredentialLifecycleDelta>,
+    coalesced: &[CoalescedSlotDelta],
 ) -> Result<(), StoreError> {
-    let coalesced = coalesce_lifecycle_deltas(deltas);
     if coalesced.is_empty() {
         return Ok(());
     }
     match db {
-        StoreDatabase::Postgres(pool) => apply_lifecycle_deltas_pg(pool, &coalesced).await,
+        StoreDatabase::Postgres(pool) => apply_lifecycle_deltas_pg(pool, coalesced).await,
     }
 }
 
@@ -1252,56 +1403,66 @@ impl GatewayObservabilityStore {
             .join(day)
             .join(format!("{evidence_id}.json.gz"));
 
-        let (body_raw, trim_val) =
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                serialize_evidence_body(&input.inbound_body_json, self.max_body_bytes)
-            })) {
-                Ok(pair) => pair,
-                Err(_) => {
+        let max_body_bytes = self.max_body_bytes;
+        let prep_evidence_id = evidence_id.clone();
+        let prep_kind = input.kind.clone();
+        let prep_captured_at = captured_at.clone();
+        let prep_body_json = input.inbound_body_json;
+        let prep_summary_json = input.summary_json;
+        let prepared = tokio::task::spawn_blocking(move || {
+            let (body_raw, trim_val) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    serialize_evidence_body(&prep_body_json, max_body_bytes)
+                })) {
+                    Ok(pair) => pair,
+                    Err(_) => return Err("body_panic"),
+                };
+            let summary_redacted =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    redact_json_value(&prep_summary_json, false)
+                })) {
+                    Ok(val) => val,
+                    Err(_) => return Err("summary_panic"),
+                };
+            let summary_raw =
+                serde_json::to_string(&summary_redacted).unwrap_or_else(|_| "{}".to_string());
+            let record = format!(
+                r#"{{"schema":1,"evidence_id":{},"kind":{},"captured_at":{},"body_source":"inbound","trim":{},"summary":{},"body":{}}}"#,
+                serde_json::to_string(&prep_evidence_id).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(&prep_kind).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(&prep_captured_at).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(&trim_val).unwrap_or_else(|_| "null".to_string()),
+                summary_raw,
+                body_raw
+            );
+            let raw_bytes = record.len() as i64;
+            let sha256 = sha256_hex(record.as_bytes());
+            let gz_bytes = gzip_compress_bytes(record.as_bytes()).map_err(|_| "gzip_err")?;
+            Ok((raw_bytes, sha256, gz_bytes))
+        })
+        .await;
+
+        let (raw_bytes, sha256, gz_bytes) = match prepared {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(reason)) => {
+                if reason == "body_panic" {
                     tracing::error!(
                         evidence_id = %evidence_id,
                         kind = %input.kind,
                         "evidence body redaction/serialization panicked; skipping item"
                     );
-                    self.counters
-                        .evidence_failed
-                        .fetch_add(1, Ordering::Relaxed);
-                    return None;
+                } else if reason == "summary_panic" {
+                    tracing::error!(
+                        evidence_id = %evidence_id,
+                        kind = %input.kind,
+                        "evidence summary redaction panicked; skipping item"
+                    );
                 }
-            };
-        let summary_redacted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            redact_json_value(&input.summary_json, false)
-        })) {
-            Ok(val) => val,
-            Err(_) => {
-                tracing::error!(
-                    evidence_id = %evidence_id,
-                    kind = %input.kind,
-                    "evidence summary redaction panicked; skipping item"
-                );
                 self.counters
                     .evidence_failed
                     .fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-        };
-        let summary_raw =
-            serde_json::to_string(&summary_redacted).unwrap_or_else(|_| "{}".to_string());
-
-        let record = format!(
-            r#"{{"schema":1,"evidence_id":{},"kind":{},"captured_at":{},"body_source":"inbound","trim":{},"summary":{},"body":{}}}"#,
-            serde_json::to_string(&evidence_id).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(&input.kind).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(&captured_at).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(&trim_val).unwrap_or_else(|_| "null".to_string()),
-            summary_raw,
-            body_raw
-        );
-        let raw_bytes = record.len() as i64;
-        let sha256 = sha256_hex(record.as_bytes());
-
-        let gz_bytes = match gzip_compress_bytes(record.as_bytes()) {
-            Ok(b) => b,
             Err(_) => {
                 self.counters
                     .evidence_failed
@@ -2604,5 +2765,288 @@ mod tests {
             canonical_gemini_usage_account_id("celly131417", "gemini:email:already@ok.test"),
             "gemini:email:already@ok.test"
         );
+    }
+
+    #[tokio::test]
+    async fn flush_failure_restores_and_accumulates_lifecycle_deltas_within_max_pending() {
+        let lazy_pg = StoreDatabase::Postgres(
+            crate::db::build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2)
+                .expect("build lazy pg pool"),
+        );
+        let dir = temp_test_dir("obs_requeue");
+        let store = GatewayObservabilityStore::new(lazy_pg, None, dir.clone());
+
+        store.record_lifecycle_delta(CredentialLifecycleDelta {
+            slot_id: "vm-01".to_string(),
+            provider: "anthropic".to_string(),
+            account_id: Some("acct-1".to_string()),
+            http_status: 200,
+            is_success: true,
+            input_tokens: 100,
+            output_tokens: 40,
+            total_cost: 0.10,
+            actual_cost: 0.12,
+            duration_ms: 500,
+            first_token_ms: Some(120),
+            timestamp_iso: "2026-12-17T01:00:00.000Z".to_string(),
+            ..Default::default()
+        });
+
+        // PG is unreachable -> flush must fail AND restore delta back into `pending.lifecycle_deltas`.
+        assert!(store.flush().await.is_err());
+        assert_eq!(store.stats().lifecycle_deltas_flushed, 0);
+        assert_eq!(store.pending_counts().0, 1);
+
+        // Record a second delta for the same slot after failure, then flush again (still unreachable):
+        // both deltas must remain numerically accumulated rather than overwritten.
+        store.record_lifecycle_delta(CredentialLifecycleDelta {
+            slot_id: "vm-01".to_string(),
+            provider: "anthropic".to_string(),
+            account_id: Some("acct-1".to_string()),
+            http_status: 200,
+            is_success: true,
+            input_tokens: 250,
+            output_tokens: 60,
+            total_cost: 0.35,
+            actual_cost: 0.42,
+            duration_ms: 700,
+            first_token_ms: Some(180),
+            timestamp_iso: "2026-12-17T01:05:00.000Z".to_string(),
+            ..Default::default()
+        });
+        assert!(store.flush().await.is_err());
+        {
+            let p = store.pending.lock();
+            let vm01 = p.lifecycle_deltas.get("vm-01").expect("vm-01 restored");
+            assert_eq!(vm01.requests, 2);
+            assert_eq!(vm01.success_requests, 2);
+            assert_eq!(vm01.input_tokens, 350);
+            assert_eq!(vm01.output_tokens, 100);
+            assert!((vm01.total_cost - 0.45).abs() < 1e-12);
+            assert!((vm01.actual_cost - 0.54).abs() < 1e-12);
+            assert_eq!(vm01.event_count, 2);
+            assert_eq!(
+                vm01.first_used_at.as_deref(),
+                Some("2026-12-17T01:00:00.000Z")
+            );
+            assert_eq!(
+                vm01.last_used_at.as_deref(),
+                Some("2026-12-17T01:05:00.000Z")
+            );
+        }
+
+        // Concurrent arrival during a failed flush: `restore_failed_lifecycle_deltas` must merge
+        // numerically for matching keys AND enforce `max_pending` cap for new keys.
+        let mut pending = BTreeMap::new();
+        merge_raw_delta_into_map(
+            &mut pending,
+            CredentialLifecycleDelta {
+                slot_id: "vm-01".to_string(),
+                provider: "anthropic".to_string(),
+                http_status: 200,
+                is_success: true,
+                input_tokens: 50,
+                total_cost: 0.05,
+                actual_cost: 0.05,
+                timestamp_iso: "2026-12-17T02:00:00.000Z".to_string(),
+                ..Default::default()
+            },
+            2,
+        );
+        merge_raw_delta_into_map(
+            &mut pending,
+            CredentialLifecycleDelta {
+                slot_id: "vm-02".to_string(),
+                provider: "anthropic".to_string(),
+                http_status: 200,
+                is_success: true,
+                input_tokens: 80,
+                total_cost: 0.08,
+                actual_cost: 0.08,
+                timestamp_iso: "2026-12-17T02:01:00.000Z".to_string(),
+                ..Default::default()
+            },
+            2,
+        );
+
+        let mut failed = BTreeMap::new();
+        merge_raw_delta_into_map(
+            &mut failed,
+            CredentialLifecycleDelta {
+                slot_id: "vm-01".to_string(),
+                provider: "anthropic".to_string(),
+                http_status: 200,
+                is_success: true,
+                input_tokens: 150,
+                total_cost: 0.15,
+                actual_cost: 0.15,
+                timestamp_iso: "2026-12-17T01:50:00.000Z".to_string(),
+                ..Default::default()
+            },
+            2,
+        );
+        merge_raw_delta_into_map(
+            &mut failed,
+            CredentialLifecycleDelta {
+                slot_id: "vm-03".to_string(),
+                provider: "anthropic".to_string(),
+                http_status: 200,
+                is_success: true,
+                input_tokens: 999,
+                total_cost: 0.99,
+                actual_cost: 0.99,
+                timestamp_iso: "2026-12-17T01:55:00.000Z".to_string(),
+                ..Default::default()
+            },
+            2,
+        );
+
+        restore_failed_lifecycle_deltas(&mut pending, failed, 2);
+        assert_eq!(pending.len(), 2, "must not exceed max_pending cap");
+        let merged_vm01 = pending.get("vm-01").expect("vm-01 present");
+        assert_eq!(merged_vm01.requests, 2);
+        assert_eq!(merged_vm01.input_tokens, 200);
+        assert!((merged_vm01.total_cost - 0.20).abs() < 1e-12);
+        assert_eq!(
+            merged_vm01.first_used_at.as_deref(),
+            Some("2026-12-17T01:50:00.000Z")
+        );
+        assert_eq!(
+            merged_vm01.last_used_at.as_deref(),
+            Some("2026-12-17T02:00:00.000Z")
+        );
+        assert!(pending.contains_key("vm-02"));
+        assert!(!pending.contains_key("vm-03"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_evidence_capture_enforces_byte_cap_and_drops_oversized_snapshots() {
+        let dir = std::env::temp_dir().join(format!("vm2api-obs-cap-{}", Uuid::new_v4()));
+        let db = StoreDatabase::Postgres(
+            crate::db::build_pg_pool("postgresql://t:t@127.0.0.1:1/t", 1).expect("lazy pool"),
+        );
+        let store = GatewayObservabilityStore::new(db, None, dir.clone());
+
+        // Oversized routine session_snapshot (> MAX_STAGED_SESSION_SNAPSHOT_BYTES) is skipped.
+        store.record_evidence_capture(EvidenceCaptureInput {
+            kind: EVIDENCE_KIND_SESSION_SNAPSHOT.to_string(),
+            request_id: "req-giant".to_string(),
+            account_id: None,
+            vm_id: Some("vm-1".to_string()),
+            session_key: Some("sess-giant".to_string()),
+            status: Some(200),
+            error_code: None,
+            error_class: None,
+            summary_json: json!({}),
+            inbound_body_json: json!({ "big": "x".repeat(MAX_STAGED_SESSION_SNAPSHOT_BYTES + 128) }),
+            created_at: now_iso(),
+        });
+        assert_eq!(store.pending.lock().staged_snapshots.len(), 0);
+
+        // Multiple 4 MiB session snapshots must stay within MAX_PENDING_OBSERVABILITY_BYTES.
+        let chunk = "y".repeat(4 * 1024 * 1024);
+        for idx in 0..12 {
+            store.record_evidence_capture(EvidenceCaptureInput {
+                kind: EVIDENCE_KIND_SESSION_SNAPSHOT.to_string(),
+                request_id: format!("req-{idx}"),
+                account_id: None,
+                vm_id: Some("vm-1".to_string()),
+                session_key: Some(format!("sess-{idx}")),
+                status: Some(200),
+                error_code: None,
+                error_class: None,
+                summary_json: json!({}),
+                inbound_body_json: json!({ "payload": chunk }),
+                created_at: now_iso(),
+            });
+        }
+        let p = store.pending.lock();
+        assert!(p.pending_evidence_bytes <= MAX_PENDING_OBSERVABILITY_BYTES);
+        assert!(p.staged_snapshots.len() <= 8);
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updated_session_snapshot_moves_to_tail_and_remains_evictable_under_byte_pressure() {
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!("vm2api-obs-order-{}", Uuid::new_v4()));
+        let db = StoreDatabase::Postgres(
+            crate::db::build_pg_pool("postgresql://t:t@127.0.0.1:1/t", 1).expect("lazy pool"),
+        );
+        let store = GatewayObservabilityStore::new(db, None, dir.clone());
+
+        let record_snapshot = |session_key: &str, req_id: &str, payload_bytes: usize| {
+            store.record_evidence_capture(EvidenceCaptureInput {
+                kind: EVIDENCE_KIND_SESSION_SNAPSHOT.to_string(),
+                request_id: req_id.to_string(),
+                account_id: None,
+                vm_id: Some("vm-1".to_string()),
+                session_key: Some(session_key.to_string()),
+                status: Some(200),
+                error_code: None,
+                error_class: None,
+                summary_json: json!({}),
+                inbound_body_json: json!({ "payload": "a".repeat(payload_bytes) }),
+                created_at: now_iso(),
+            });
+        };
+
+        let assert_invariants = || {
+            let p = store.pending.lock();
+            assert_eq!(
+                p.snapshot_order.len(),
+                p.staged_snapshots.len(),
+                "snapshot_order and staged_snapshots must stay 1-to-1"
+            );
+            let order_set: HashSet<&String> = p.snapshot_order.iter().collect();
+            let map_set: HashSet<&String> = p.staged_snapshots.keys().collect();
+            assert_eq!(order_set, map_set);
+            let expected_bytes: usize = p
+                .staged_snapshots
+                .values()
+                .map(|(_, b)| *b)
+                .chain(p.evidence_captures.iter().map(|(_, b)| *b))
+                .sum();
+            assert_eq!(p.pending_evidence_bytes, expected_bytes);
+            assert!(p.pending_evidence_bytes <= MAX_PENDING_OBSERVABILITY_BYTES);
+        };
+
+        // Stage 6 sessions x 5 MiB = 30 MiB (fits within 32 MiB cap), with sess-a at the front.
+        for key in ["sess-a", "sess-b", "sess-c", "sess-d", "sess-e", "sess-f"] {
+            record_snapshot(key, &format!("req-init-{key}"), 5 * 1024 * 1024);
+            assert_invariants();
+        }
+
+        // Repeatedly update sess-a with 7 MiB (> remaining headroom), triggering eviction.
+        // sess-a must move to the tail of snapshot_order instead of getting detached.
+        for round in 1..=3 {
+            record_snapshot("sess-a", &format!("req-update-{round}"), 7 * 1024 * 1024);
+            assert_invariants();
+            let p = store.pending.lock();
+            assert_eq!(p.snapshot_order.back().map(String::as_str), Some("sess-a"));
+            assert!(p.staged_snapshots.contains_key("sess-a"));
+        }
+
+        // Apply byte pressure with fresh sessions; sess-a must now be evictable.
+        for idx in 0..8 {
+            record_snapshot(
+                &format!("sess-new-{idx}"),
+                &format!("req-new-{idx}"),
+                5 * 1024 * 1024,
+            );
+            assert_invariants();
+        }
+
+        let p = store.pending.lock();
+        assert!(
+            !p.staged_snapshots.contains_key("sess-a"),
+            "sess-a must be evicted under subsequent byte pressure"
+        );
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

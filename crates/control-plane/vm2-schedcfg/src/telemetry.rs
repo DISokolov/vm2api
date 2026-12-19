@@ -369,7 +369,7 @@ pub fn claude_update_live(
         if let Some(h @ Value::Object(_)) = &live.kernel_health {
             m.insert(
                 "kernel_busy".into(),
-                json!(crate::gate::kernel_busy(Some(h))),
+                json!(crate::gate::kernel_admission_busy(Some(h))),
             );
             m.insert(
                 "runtime_max_concurrency".into(),
@@ -575,6 +575,7 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                 l.external_in_flight,
                 live.omit_codex_dynamic,
                 &sctx,
+                l.daily_sessions_used,
             ) {
                 out.push(u);
             }

@@ -210,7 +210,7 @@ vm2api includes an adaptive gateway that natively supports these ecosystems:
 | `/v1/models` | Standard model list API | Subscription keys are filtered by `group_type` (`openai` / `anthropic` / `all`); `api` keys list upstream models by the configured endpoint protocol |
 | `/v1/images/*` | OpenAI Images API | GPT Image and Gemini/Imagen image models (`gemini-3.1-flash-image` and others); also available via Chat / Responses / Gemini `responseModalities: ["IMAGE"]` |
 
-Gemini host mode is enabled with a local signed payload via `--gemini-payload-source DIR` (Linux amd64; payloads are no longer distributed publicly). It supports a pool of resident CRAGGemini processes and isolated terminals with dual Antigravity CLI `1.5.20` / `1.5.27` profiles, and provides multi-protocol inference through `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/*` and dedicated Gemini keys, plus host subscription redemption. See [Gemini host](docs/gemini-host.md) and [Gemini maintenance](docs/gemini-maintenance.md).
+Gemini host mode is enabled with a local signed payload via `--gemini-payload-source DIR` (Linux amd64; payloads are no longer distributed publicly). It supports a pool of resident CRAGGemini processes and isolated Antigravity CLI `1.6.0` terminals, and provides multi-protocol inference through `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/*` and dedicated Gemini keys, plus host subscription redemption. See [Gemini host](docs/gemini-host.md) and [Gemini maintenance](docs/gemini-maintenance.md).
 
 ---
 

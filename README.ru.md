@@ -210,7 +210,7 @@ curl -sS http://127.0.0.1:8787/v1/messages \
 | `/v1/models` | Стандартный API списка моделей | Ключи подписок фильтруются по `group_type` (`openai` / `anthropic` / `all`); ключи типа `api` показывают модели upstream по протоколу настроенного эндпоинта |
 | `/v1/images/*` | OpenAI Images API | GPT Image и модели изображений Gemini/Imagen (`gemini-3.1-flash-image` и другие); также доступно через Chat / Responses / Gemini `responseModalities: ["IMAGE"]` |
 
-Режим хоста Gemini включается локальным подписанным пакетом через `--gemini-payload-source DIR` (Linux amd64; пакеты больше не распространяются публично). Он поддерживает пул постоянно работающих процессов CRAGGemini и изолированные терминалы с двумя профилями Antigravity CLI `1.5.20` / `1.5.27`, обеспечивает инференс по нескольким протоколам через `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/*` и отдельные ключи Gemini, а также активацию подписки хоста. См. [хост Gemini](docs/gemini-host.md) и [обслуживание Gemini](docs/gemini-maintenance.md).
+Режим хоста Gemini включается локальным подписанным пакетом через `--gemini-payload-source DIR` (Linux amd64; пакеты больше не распространяются публично). Он поддерживает пул постоянно работающих процессов CRAGGemini и изолированные терминалы Antigravity CLI `1.6.0`, обеспечивает инференс по нескольким протоколам через `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/*` и отдельные ключи Gemini, а также активацию подписки хоста. См. [хост Gemini](docs/gemini-host.md) и [обслуживание Gemini](docs/gemini-maintenance.md).
 
 ---
 

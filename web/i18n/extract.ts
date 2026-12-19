@@ -11,6 +11,7 @@ import {
   readTitle,
   recordUsage,
   relativeToWeb,
+  routeFiles,
   scanLogic,
 } from './project.ts'
 import { analyze } from './transform.ts'
@@ -37,6 +38,7 @@ const logic = scanLogic(files)
 const used = new Map<string, string>()
 const skipped = new Map<string, string>()
 const usage: RuleUsage = new Map()
+const keysByFile = new Map<string, string[]>()
 for (const file of files) {
   const rel = relativeToWeb(file)
   const rule = config.files.get(rel)
@@ -49,6 +51,7 @@ for (const file of files) {
     runtime: rule?.runtime,
   })
   recordUsage(usage, rel, result.forced, result.wrapped)
+  keysByFile.set(path.resolve(file), result.keys.map(({ key }) => key))
   for (const { key, line } of result.keys) if (!used.has(key)) used.set(key, `${rel}:${line}`)
   for (const { key, line } of result.skipped) if (!skipped.has(key)) skipped.set(key, `${rel}:${line}`)
 }
@@ -65,6 +68,7 @@ fs.writeFileSync(
 )
 
 process.stdout.write(`strings: ${used.size}, skipped: ${skippedOnly.length}\n`)
+const untranslated: string[] = []
 for (const lang of LANGS) {
   const dict = readDictionary(lang)
   let missing = 0
@@ -79,9 +83,16 @@ for (const lang of LANGS) {
     else delete dict[key]
   }
   writeDictionary(lang, dict)
+  for (const route of config.complete) {
+    const keys = new Set<string>()
+    for (const file of routeFiles(route, files)) for (const key of keysByFile.get(file) ?? []) keys.add(key)
+    for (const key of [...keys].sort()) if (!dict[key]) untranslated.push(`${route} ${lang}: ${JSON.stringify(key)}`)
+  }
   process.stdout.write(`${lang}: translated ${used.size - missing}, missing ${missing}, obsolete ${obsolete}\n`)
 }
 
 const dead = deadRules(config, usage)
 for (const rule of dead) process.stderr.write(`dead rule: ${rule}\n`)
 if (dead.length) process.exitCode = 1
+for (const entry of untranslated) process.stderr.write(`untranslated: ${entry}\n`)
+if (untranslated.length) process.exitCode = 1

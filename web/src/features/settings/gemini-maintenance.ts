@@ -8,7 +8,7 @@ export const GEMINI_LOCAL_PREPARE_COMMAND =
   'sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api'
 
 export const GEMINI_INSTALL_COMMAND =
-  'curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir /opt/vm2api'
+  'curl -fsSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir /opt/vm2api'
 
 export const geminiCheckLabels: Record<string, string> = {
   platform: '宿主机架构',
@@ -318,9 +318,9 @@ export function buildGeminiHostUpgradeCommand(
     .trim()
     .replace(/^v/, '')
   if (/^\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?$/.test(cleanVer)) {
-    return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh | sudo bash -s -- prepare-gemini --dir ${dir}`
+    return `curl -fsSL https://raw.githubusercontent.com/DISokolov/vm2api/v${cleanVer}/deploy/install.sh | sudo bash -s -- prepare-gemini --dir ${dir}`
   }
-  return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir ${dir}`
+  return `curl -fsSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir ${dir}`
 }
 
 export function isGeminiHostBundleOutdated(

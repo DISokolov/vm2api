@@ -1,5 +1,5 @@
 {
-  "complete": ["overview", "statistics", "vm"],
+  "complete": ["overview", "statistics", "vm", "logs", "lifecycles", "import", "pools", "specs", "proxies", "keys"],
   "exclude": [],
   "allow": [],
   "files": {

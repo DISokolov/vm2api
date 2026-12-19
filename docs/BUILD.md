@@ -165,4 +165,4 @@ curl -sS --noproxy '*' http://127.0.0.1:8787/health
 
 ---
 
-问题反馈见 [README](../README.zh-CN.md#-问题反馈)。
+交流见仓库 [README](../README.md)。

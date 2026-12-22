@@ -1,6 +1,250 @@
 # Changelog
 Entries before 2.0.215 are available in the Chinese [CHANGELOG.md](CHANGELOG.md).
 
+## 2.0.244 — 2026-12-22
+
+## Summary
+
+Fixed an issue that prevented clients from uploading images to Claude Opus 5.6 / Sonnet 5.6 because `/v1/models` omitted multimodal capabilities such as `image_input`.
+
+## Bug fixes
+
+- **Image and multimodal capabilities in Claude `/v1/models`**: Rust (`build_parity_entry`, `default_claude_seed_models`) and Node (`buildAnthropicParityModelEntry`) now include the official `image_input`, `pdf_input`, `structured_outputs` and `context_management` fields for Anthropic models. Explicit policy overrides are preserved, and other providers’ models are unaffected. `models_from_policy_setting` returns the full capability structure for every Claude model in `model-policy`, so clients no longer assume Opus 5.6 / Sonnet 5.6 lack image support. This patch has not been tested in production and was merged directly without remote CI as instructed. (#4863)
+
+## Upgrade notes
+
+- No database migrations. Regular and hot updates are supported. Existing databases require no manual changes to `model_policy`. The changes take effect immediately after upgrade on `/v1/models` and `/v1/models/:id`.
+
+## 2.0.243 — 2026-12-22
+
+## Summary
+
+Claude Opus 5.6 and Sonnet 5.6 are supported by default, a client terms-of-service signal no longer causes spurious Google account initialization failures, and administrators can monitor or reject sessions of unknown origin on Claude subscription accounts.
+
+## Highlights
+
+- **Opus 5.6 and Sonnet 5.6**: both models now appear by default in the model catalog, account pool selector and price list. Usage is billed at official standard rates. If you already enabled them manually, your settings are preserved without duplicate entries. The `opus` and `sonnet` aliases are unchanged. Not yet tested against a live upstream. (#4843)
+- **Claude Code 2.1.354**: CRAG 6.0.42 matches the request format, version and prompts of the official Claude Code 2.1.354 release and adds Opus 5.6 and Sonnet 5.6 to the kernel. (#4844)
+- **Codex video**: added endpoints for video upload, confirmation and understanding. Clients upload directly to the upstream; the gateway stores no video. File ownership records now live in Redis for 24 hours, survive restarts and are shared across instances. Requires Codex kernel 0.5.25. Video and voice calls have not yet been tested with real accounts. (#4849)
+- **Reject external sessions**: under Settings → Account pool → Auxiliary settings, administrators can set “Reject external sessions” for Claude subscription accounts to Off, Monitor or Enforce. Group pools can override this setting. The default is Off. Monitor mode flags requests in the logs without blocking them. (#4801)
+- **Imports and specs**: when importing a Claude package that creates a new computer, you can emulate macOS, Linux or Windows. The macOS spec page also accepts custom fingerprint JSON and rejects invalid values. (#4835, #4840)
+- **VM page**: restored the previous design of the list, details page and dialogs while keeping subsequent fixes and features. The dashboard has separate Anthropic, OpenAI and Google sections. Click “Details” to see only that platform’s slots. You can resize, hide and reorder columns and select rows across pages for bulk actions. (#4850)
+- **VMs and browser desktop**: returning from VM details preserves filters, page number and scroll position. The slot creation notification links directly to the new slot. The browser desktop automatically retries if the first connection drops and offers a “Reconnect” button after disconnection. (#4821, #4822, #4823, #4824)
+- **Gemini OAuth concurrency**: the panel once again lets you set per-account concurrency for Gemini OAuth and Antigravity accounts and shows the actual capacity. (#4839)
+
+## Bug fixes
+
+- **Google account initialization**: accounts authorized in AGY CLI after switching networks or VPNs no longer fail initialization solely because of the preliminary `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT` signal. Eligibility requests use the same identity as agy on the host, and errors related to client terms of service are reported accurately. (#4827, #4838)
+- **Google 403 ban detection**: when a Google 403 includes both a client terms-of-service signal and an explicit ban code, it is treated as a ban rather than an unsupported client with a few seconds of cooldown. This change covers only legacy Node and Python, not Rust yet. (#4841)
+- **Codex image generation**: `gpt-image-2.6-sunburst`, `gpt-image-2.5-flare` and `gpt-image-2.5-sunburst` no longer trigger a false `502 model_mismatch` when the upstream reports `gpt-image-2-codex` as the backend model. Tested only with a local mock upstream. The cause of `502` (`eof_without_image`) during streaming image generation remains unknown; this release only adds diagnostics for it. (#4836)
+- **False 400s from risk checks**: checks now run after account selection, cover only Anthropic accounts by default and skip out-of-scope accounts. Short text, continuation prompts and client templates no longer trigger blocks. Ordinary upstream 400 responses pass through unchanged. (#4846)
+- **Working directory and memory paths**: reverted a rule that could redirect another project’s memory to the current project. The gateway now recognizes `cwd:` in client environment information and ignores examples in code blocks. Preserving client paths verbatim requires a newer CRAG than the bundled 6.0.42, so #4806 is only partially resolved. (#4837, #4845)
+- **Codex request compatibility**: editing `spawn_agent` role descriptions in long sessions no longer causes `400 conflicting schema`. A missing response header no longer causes healthy `gpt-6.2-sol` slots to be marked as degraded. (#4789, #4792)
+- **Panel and kernels**: the overview updates immediately after slot creation or egress binding. Installing a cached kernel on multiple slots no longer succeeds only on the first slot and fails with `kernel_pull_busy` on the rest. (#4826, #4834)
+
+## Internal improvements
+
+- **Inbound request isolation**: the server assigns each incoming request an ID and checks that authorization, outbound requests and database records agree. Requests with identical client IDs can no longer use each other’s leases. **If you look up request logs by custom request ID, switch to the `x-kin-ingress-id` response header.** (#4808, #4814)
+- **Scheduling and rate limiting**: when two gateways share execution slots, the scheduler wakes compatible candidates and releases slots in batches. This significantly reduced p95 queue time under heavy load. The author’s tests showed a slight regression under normal load. Long-running streams in a live cloud environment remain untested. Execution slot sharing is off by default. Redis RPM window checks and counting are now combined, and timing metrics break down the steps from ingress to database reservation. (#4779, #4830, #4819)
+
+## Upgrade notes
+
+- New database migration `060_claude_session_trust.sql` creates a Claude session trust table and adds a column with a `CHECK` constraint to the account pool table. Zero-downtime blue-green upgrades are not possible. Run `deploy/bluegreen/bg-deploy.sh --restart` and plan for a brief outage.
+- Scripts and clients that look up request logs by custom request ID should switch to the `x-kin-ingress-id` response header.
+- Listing only `claude-opus-5` or `claude-sonnet-5` in a slot’s allowed models no longer grants access to 5.6. Add `claude-opus-5-6` or `claude-sonnet-5-6` explicitly where needed.
+- If you manually enabled Opus 5.6 or Sonnet 5.6 before upgrading, saved parameters override the new defaults. Check the output limit (officially 128000), 1M context and thinking mode in model settings.
+- Only Google Cloud currently offers Fast mode for Opus 5.6. The built-in price list has no Fast rate, so usage through such channels is billed at the standard rate.
+- Codex file references are stricter. If a `file_id` was not uploaded through this gateway or its registration expired, the gateway returns `404 file_unavailable` instead of forwarding it to a Codex account. Upload the file again. Direct API channels still forward unregistered `file_id` values unchanged. (#4849)
+- Dedicated kernels and remote slots no longer accept `/v1/files` uploads. The gateway switches to a shared-kernel slot in the account pool if available; otherwise it returns `501`. (#4849)
+- If Redis is configured but unreachable, OpenAI requests referencing a `file_id` return `503 file_registry_unavailable`, including on Direct API channels. (#4849)
+- Risk checks, including device and session bans, now apply only to requests for accounts in scope. To keep checking OpenAI or Google accounts, enable the corresponding switches or select the accounts in risk settings.
+- For existing Claude slots, update CRAG in the panel to `6.0.42` (`payload-2026.12.22-crag-6.0.42`, unchanged keys) to apply the Claude Code `2.1.354` compatibility changes.
+- The Codex kernel moves from `0.5.20` to `0.5.25`. The old kernel lacks per-account handoff, so let Codex requests drain before restarting. This upgrade procedure has not been tested. Video endpoints return `501` until the kernel is updated. (#4852)
+- This release pairs CRAG `6.0.42`, Claude Code `2.1.354`, CRAGGemini `0.6.55`, Codex kernel `0.5.25` and official AGY `1.6.0`. Rust handles the panel and inference requests for all platforms by default.
+
+## 2.0.242 — 2026-12-22
+
+## Diagnostic logging
+
+- **Codex image generation**: if an image-only key returns `502 invalid_image_response`, search the gateway logs by `request_id` for `rejected upstream image JSON` or `rejected upstream image SSE` warnings. The `reason` field explains the rejection. For `model_mismatch`, compare the requested `model` with the returned `upstream_model`. For streaming failures, also check the upstream `error_code` and `error_type`. Upstream labels are sanitized and shown as `-` when missing. (#4831)
+- This release only adds diagnostics. Response validation and billing rules are unchanged. Retest after upgrading to determine the exact cause of the 502.
+
+## Upgrade notes
+
+- No new database migrations from v2.0.241. Blue-green deployments do not require `--restart`. Upgrading directly from v2.0.238 still requires `--restart` for migration 059.
+
+## 2.0.241 — 2026-12-21
+
+## Bug fixes
+
+- **Codex child thread queues**: when multiple native child threads start together, the main thread and each child now queue independently, reducing `429 session_queue_timeout` errors caused by waiting on one another. Once the gateway identifies a child’s root session, it counts the child under that session without using another daily new-session allowance. (#4716, #4783)
+- **JEV moderation key recovery**: after a `429` or `529` from the moderation service, the key automatically becomes available after a 30-second cooldown. Consecutive errors extend the cooldown to 1 minute, then 2 minutes and up to 5 minutes. Clicking “Resume calls” in the admin panel immediately re-enables the key in the service performing moderation. `401` authentication failures still require manual intervention. (#4791, #4797)
+
+## Upgrade notes
+
+- No new database migrations from v2.0.240. Blue-green deployments do not require `--restart`. Upgrading directly from v2.0.238 still requires `--restart` for migration 059.
+
+## 2.0.240 — 2026-12-21
+
+## Highlights
+
+- **VM list**: switch between providers to see group summaries or use “All” to sort and perform bulk actions across providers. The unified list adapts to screen width and replaces the rack and heatmap views. (#4785)
+- **Tab settings**: Anthropic, OpenAI and Google tabs show the relevant plans, quotas and usage. Each remembers column widths, column order and ID display preferences separately. Expand multiple slot previews at once to compare account status. (#4804)
+
+## Bug fixes
+
+- **Large uncached requests**: if a large request misses the cache and triggers quota protection on every available slot, the gateway returns `429 quota_guard_request_too_large` without `Retry-After`. Shorten the context or split the request so clients don’t repeatedly retry it as a transient failure. The gateway still returns `503` when all concurrency slots are occupied. (#4798)
+- **Gemini host upgrades**: if the host maintenance component is outdated or reports no version, the panel prompts you to sync before replacing the payload so inference can start after upgrade. One-click upgrades of image-based installations also update `deploy/install.sh` on the host. Offline installers check that AGY meets payload requirements. (#4796)
+- **KVM license sync**: if the host license is valid but a VM has not received it, the subscription page lists affected slots and each slot’s license page shows sync status. The system retries slots in turn and rechecks them after a control plane restart or takeover. (#4799)
+- **Google quota**: once a quota snapshot expires, the VM preview hides stale per-model balances until a new snapshot arrives. (#4807)
+- **Codex image generation**: for calls to `gpt-image-2` or `gpt-image-2.6-flare` with an image-only key, the gateway now recognizes the backend model returned by Codex. Successful generation no longer results in `502 invalid_image_response`. (#4813)
+
+## Upgrade notes
+
+- No new database migrations from v2.0.239. Follow the regular blue-green procedure without `--restart` or a manual `wrap-cli/sync`. Upgrading directly from v2.0.238 still requires `--restart` for migration 059.
+- If you see `gemini_host_bundle_outdated`, copy the host sync command from Settings → Gemini maintenance, run it on the host and retry.
+- This release retains CRAG `6.0.41` and Claude Code `2.1.348` and pairs CRAGGemini `0.6.53` with official AGY `1.6.0`. Rust handles the panel and inference requests for all platforms by default.
+
+## 2.0.239 — 2026-12-21
+
+## Summary
+
+New image-only keys issued by administrators can use all available Codex and Gemini image generation resources by default, without creating or binding a physical account pool.
+
+## Highlights
+
+- **Image-only keys**: added “All available resources” mode (`pool_binding_mode=all_resources`). For each request, the gateway selects eligible accounts based on the model and tenant permissions, including accounts in built-in virtual pools and host Gemini environments without VMs. (#4784)
+- **Specific account pools**: choose “Specific account pool” to restrict resources. Existing pool-bound keys (`strict_pool`) keep their assigned pools. Routing for standard keys is unchanged. (#4784)
+- **Gemini environments**: before disabling an environment in the VM list, the panel shows the target and impact and asks for confirmation. (#4787)
+
+## Bug fixes
+
+- **Long Claude conversations**: during context compaction, CRAG 6.0.41 lets branches sharing a cache reuse the parent session’s system prompt and 1-hour cache lifetime, reducing repeated processing of the same context. (dofastted/crag#134, #4800)
+- **Codex usage**: VM statistics and the overview now show only the weekly quota for accounts with no other quota, avoiding a misleading empty 5-hour window. (#4786)
+- **Client blocking**: the gateway consistently returns `client_blocked` for blocked clients so callers can identify them. Also fixed the PostgreSQL 18 end-to-end test baseline. (#4777)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.239`, all-Rust panel by default, Rust data plane for Anthropic, Codex, Gemini and Direct API |
+| CRAG | `6.0.41` (`payload-2026.12.21-crag-6.0.41`), unchanged signing and payload keys |
+| CRAGGemini | Verified latest R2 version `0.6.53`; regular upgrades retain the payload installed on the host |
+| Claude Code | `2.1.348` |
+| AGY | Official, unmodified `1.6.0` |
+
+## Upgrade notes
+
+- **Plan for brief downtime when upgrading from v2.0.238.** The control plane must run this release’s only new PostgreSQL migration, `059_image_key_all_resources.sql`, at startup. It rebuilds image key constraints. For blue-green deployments, run `deploy/bluegreen/bg-deploy.sh --restart`.
+- If image-only keys are already enabled, keep `KIN_IMAGE_KEY_FLEET_VERSION=1` in `.env`. Issue “All available resources” keys only after all gateways and schedulers are upgraded and migration 059 succeeds.
+- For existing Claude slots, update CRAG to `6.0.41` in the panel to apply the compaction cache fix. Pair CRAGGemini `0.6.53` with AGY `1.6.0` on the host.
+
+## 2.0.238 — 2026-12-21
+
+## Summary
+
+Scheduled OpenAI/Codex degradation checks skip healthy accounts and automatically lift restrictions when a probe confirms recovery, without changing scheduling weights.
+
+## Highlights
+
+- **Scheduled checks**: only running accounts that are degraded, limited or not yet probed are retested. Manual checks can still cover all running accounts. (#4761)
+- **Scheduling tiers**: a successful probe no longer raises the tier to 10, and automatic proxy changes no longer reset it to `auto`. (#4761)
+- **Check details**: Plugins (`/plugins`) shows the next check time and account count. Slots (`/vm`) shows why an account is limited. Logs (`/logs`) shows current degradation signals and links to the affected slot. (#4761)
+- **Session management**: administrators can limit new sessions in a rolling 60-minute window and view active main sessions, idle reserved seats and subagents separately. (#4754, #4769)
+- **Slot management**: Claude and GPT dialogs for accounts, quotas, statistics and maintenance now have more consistent layouts. Reusing a deleted slot’s ID shows the new account’s email and name correctly. (#4738, #4749)
+
+## Bug fixes
+
+- **Cross-gateway quotas**: streaming requests reserve a call in advance so multiple gateways cannot spend the last call twice. Reservations also work for legacy keys with an empty status. (#4772, #4774)
+- **Account recovery**: the panel no longer shows Claude accounts as limited after usage drops, and a 401 during a usage lookup no longer disables a working account. (#4765, #4756)
+- **Codex quotas**: refreshing one window no longer lifts restrictions on the other prematurely. Delayed writes of stale state no longer affect newly authorized accounts. (#4760, #4762)
+- **Long conversations**: resumed Codex conversations recognize MCP tools updated multiple times. Cleaning up old conversations no longer deletes new records by mistake. (#4746, #4750)
+- **Resuming Claude conversations**: tool results can wait for the previous turn to release its seat. Subagents share the main session’s seat, reducing queue timeouts and duplicate reservations under concurrency. (#4697, #4684, #4769)
+- **Request limits**: running kernels immediately pick up changes to the Codex request body limit. Gemini rejects or truncates oversized input according to admin settings. (#4748, #4768)
+- **Claude requests**: the gateway sets cache lifetimes supported by the current kernel. Local parameter errors no longer trigger session bans. (#4755)
+- **Refusal cache**: snippets now come only from user messages, reducing false blocks on other requests sharing the same system prompt. (#4759)
+- **Panel upgrades**: fixed incorrect architecture selection on ARM64 hosts and premature version updates after failed image pulls. (#4747, #4752)
+- **Gateway scheduling**: gateways coordinate execution slot use, determine remote slot availability from live connections and log why request reads, authentication or concurrency seat acquisition failed. (#4772, #4753, #4770)
+- **Storage**: SQLite tools are for offline migration and validation only. The Rust gateway handles regular requests using PostgreSQL and Redis. (#4764)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.238` (all-Rust panel and Rust request handling on all platforms by default) |
+| CRAG | `6.0.40` (`payload-2026.12.20-crag-6.0.40`) |
+| CRAGGemini | Compatible with 0.6.52 (verified latest on R2); regular upgrades retain the installed host payload |
+| Claude Code | `2.1.348` (upstream `2.1.353` available; CRAG sync pending) |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Plan for brief downtime when upgrading from v2.0.237**. At startup, the control plane automatically runs 10 PostgreSQL migrations, 049–058.
+- 049 removes system prompt snippets from the existing refusal cache, 050–054 and 056 preserve seat migration history, and 055 guards against out-of-order Codex state writes.
+- 057 reserves calls for cross-gateway requests. 058 records which account retains the proxy after a slot is retired.
+- 049 and 051–054 prevent zero-downtime blue-green switching. For blue-green deployments, run `deploy/bluegreen/bg-deploy.sh --restart`.
+- Regular upgrades retain the installed CRAGGemini payload. Pair 0.6.52 with unmodified AGY 1.6.0.
+
+## 2.0.237 — 2026-12-21
+
+### Summary
+
+CRAG 6.0.40 fixes zero injection and the minimal official prompt. The panel now tracks requests in real time and issues image-only keys, and Codex weekly quota figures are more accurate.
+
+### Highlights
+
+- **Live logs**: new requests appear automatically in the list, and you can keep tracking long-running generation requests. (#4669, #4671, #4691)
+- **Image-only keys**: administrators can restrict models and account pools, bill by actual usage, successful requests or images delivered, and reconcile bills. (#4702, #4710, #4715)
+- **Slot management**: the list shows key status information for Claude, GPT and Gemini. Controls for testing, diagnostics and authorization are more consistent. (#4694, #4719, #4721, #4737)
+- **ARM64 support**: local Linux ARM64 Docker slots with the matching signed package can run CRAG natively, reducing cross-architecture emulation overhead. (#4696)
+
+### Bug fixes
+
+- **Claude prompts**: zero injection preserves incoming system prompts verbatim. The minimal official preset uses the short prompt again. Slot policy changes take effect immediately. (#4744)
+- **Codex quotas**: pro / prolite accounts with only a weekly quota show just the supplied 7D window, without an empty 5H column. Refreshing accounts with both windows preserves exhausted windows. (#4742, #4745)
+- **Switching Codex accounts and resuming conversations**: limits and cooldowns no longer carry over from the previous account. Resuming a conversation checks the original session’s account and workspace. (#4698, #4725, #4729, #4731, #4736, #4741)
+- **Gemini authorization**: standard accounts can be reauthorized directly. Workspace and Business Team account status is now detected correctly even when quota data is unavailable. (#4733, #4739)
+- **OpenAI billing**: corrected Fast mode pricing and usage attribution. Admin price overrides survive restarts. (#4704)
+
+### Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.237` (all-Rust panel and Rust request handling on all platforms by default) |
+| CRAG | `6.0.40` (`payload-2026.12.20-crag-6.0.40`) |
+| CRAGGemini | `0.6.49` (`payload-2026.12.19-gemini-0.6.49`) |
+| Claude Code | `2.1.348` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+### Upgrade notes
+
+- **Plan for brief downtime.** Upgrading from v2.0.236 automatically runs 6 database migrations (043–048) compatible with existing data. Migrations 044 and 046 prevent zero-downtime blue-green switching. For blue-green deployments, run `deploy/bluegreen/bg-deploy.sh --restart`.
+- **Update existing CRAG slots.** After upgrading the control plane, select “Upgrade to pinned version 6.0.40” for CRAG on the panel’s kernel management page and confirm. Existing keys are reused.
+
+## 2.0.236 — 2026-12-20
+
+- **Hotfix for Gemini project assignment after authorization** (#4723): completed Google Cloud project activation and assignment polling after AGY 1.6.0 unified sign-in and reauthorization. Google Pro and other accounts no longer get stuck without a project ID (`gemini_onboarding_project_missing`) after successful authorization.
+- **Upgrade notes**: this hotfix for `v2.0.235` adds no database migrations and supports smooth upgrades and zero-downtime blue-green switching. Payloads are identical to `v2.0.235` (CRAG `6.0.39` with embedded Claude Code `2.1.348` + CRAGGemini `0.6.49` + unmodified AGY `1.6.0`). For accounts stuck without a project, repeat authorization in step 2 after upgrading.
+
+## 2.0.235 — 2026-12-20
+
+- **P0 panel backend read performance improvements** (#4673): consolidated panel session authentication into a single join query, eliminated nested connection pool checkouts and moved key list refreshes to a nonblocking background task, significantly reducing panel startup and list load times.
+- **Panel loading and skeleton screens** (#4672): added shared skeleton screens, route prefetching and on-demand chart loading to the cluster, risk control, statistics and key pages. Previous data remains visible during filter changes and background refreshes to prevent blank flashes. Query caches are fully cleared and isolated on sign-in, sign-out and account switches.
+- **Per-model backoff and safe slot switching for Codex audio 400s** (#4687): when unsupported audio input causes a 400, backoff applies only to the affected slot and model. The gateway can safely retry on another slot before committing, respecting pinned slots, resumed sessions and kernel no-retry flags.
+- **Image-only API key isolation and database migration 042** (#4693): added incremental migration `042_api_keys_image_policy.sql`. The gateway blocks conflicting credentials before routing, limits which models image-only keys can see and isolates policies before scheduling and billing, laying the groundwork for further image-only features.
+- **Upgrade notes**: incremental database migration `042_api_keys_image_policy.sql` adds `key_mode` (default `'standard'`) and nullable `image_billing` to `api_keys`. It supports existing data, smooth upgrades and zero-downtime blue-green switching. Payloads remain CRAG `6.0.39` (embedded Claude Code `2.1.348`) and CRAGGemini `0.6.49` (official, unmodified AGY `1.6.0`).
+
+## 2.0.234 — 2026-12-19
+
+- **Claude Code 2.1.348 across the stack and in one-click installs** (#4682): aligned the protocol baseline, gateway and control plane defaults, one-click installer and container startup scripts with `2.1.348`. Upgrades automatically refresh the protocol spec without rolling it back, so older baselines cannot hide new capabilities.
+- **Restored missing Gemini 403 verification and appeal links** (#4648): when Google requires verification or bans an account and links are stripped from the error body, the system automatically recovers them from host logs, proxy probes and the local channel and displays them in the panel and error responses.
+- **Fixed client history overwrites caused by message ID reuse across turns** (#4683): every response and every tool call without an ID now gets a unique identifier across Responses, Chat, Anthropic, Gemini and WebSocket, preventing saved history entries from overwriting one another.
+- **Fixed missing in-flight requests in log searches by historical session ID within a tenant** (#4686): lists, summaries and exports now join historical and live session mappings with strict tenant isolation. The Rust panel reads in-flight state directly from the gateway, so session ID searches include long-running requests still in progress.
+- **Fixed misleading 503 account pool exhaustion errors from cross-platform API key misrouting** (#4685): the scheduler validates the key’s platform group and strict account pool scope before scheduling, preventing OpenAI and other models from reaching incompatible virtual account pools.
+- **Fixed Codex quota merge ties and account ownership edge cases** (#4680): corrected edge cases in cumulative streaming writes, slot promotion, refresh failures, plugin account ownership and panel sorting for more accurate quota displays and scheduling decisions.
+- **Fixed blocked panel diagnostics in Claude Code-only mode and clarified the SHM limit in settings** (#4647, #4638): panel diagnostics now accept all equivalent header aliases. When the shared request body limit exceeds 64 MiB, settings explicitly warn that the Claude CRAG channel remains capped at 64 MiB.
+- **Upgrade notes**: no new database migrations. Smooth upgrades and zero-downtime blue-green switching are supported. Payloads remain CRAG `6.0.39` (embedded Claude Code `2.1.348`) and CRAGGemini `0.6.49` (official, unmodified AGY `1.6.0`). Restarting or upgrading automatically refreshes the protocol spec to `2.1.348`.
+
 ## 2.0.233 — 2026-12-19
 
 - **CRAG upgraded to 6.0.39 (bundles Claude Code 2.1.348 with pure in-memory SHM) and protocol baseline synced** (#4676): the default payload is pinned to `payload-2026.12.19-crag-6.0.39` (zero key rotation, with a built-in spec-fix gate), and the `advisor_redacted_result` capability is synced to `config/claude-code-spec.json`.

@@ -24,8 +24,78 @@ pub struct WindowQuotaState {
     pub window_start: Option<String>,
 }
 
+/// Image-only binding mode that routes over every image-capable pool of the live snapshot,
+/// built-in virtual pools included, instead of a fixed set of bound pools.
+pub const IMAGE_ALL_RESOURCES: &str = "all_resources";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyMode {
+    #[default]
+    Standard,
+    ImageOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ImageBilling {
+    Actual,
+    PerRequest {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_price"
+        )]
+        unit_price_usd: Option<f64>,
+        #[serde(default)]
+        model_prices_usd: BTreeMap<String, f64>,
+    },
+    PerImage {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_price"
+        )]
+        unit_price_usd: Option<f64>,
+        #[serde(default)]
+        model_prices_usd: BTreeMap<String, f64>,
+    },
+}
+
+// Missing selects catalog pricing. An explicit null is a malformed override.
+fn present_price<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(d).map(Some)
+}
+
+impl ImageBilling {
+    fn valid_for(&self, models: &[CompactString]) -> bool {
+        let (unit, prices) = match self {
+            Self::Actual => return true,
+            Self::PerRequest {
+                unit_price_usd,
+                model_prices_usd,
+            }
+            | Self::PerImage {
+                unit_price_usd,
+                model_prices_usd,
+            } => (unit_price_usd, model_prices_usd),
+        };
+        let valid_price = |price: &f64| {
+            let scaled = (price * 1e8).round();
+            scaled >= 1.0 && scaled <= i64::MAX as f64 && scaled / 1e8 == *price
+        };
+        unit.iter().chain(prices.values()).all(valid_price)
+            && prices
+                .keys()
+                .all(|id| models.iter().any(|model| model.as_str() == id))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ApiKeyAuthRecord {
+    // Required on the wire. A legacy cache entry cannot establish standard privileges.
+    pub key_mode: KeyMode,
+    pub image_billing: Option<ImageBilling>,
     pub id: CompactString,
     pub key_hash: CompactString,
     /// Creator/account `api_keys.user_id` (used for `usage_logs.user_id`, billing, and non-admin tenant fallback).
@@ -77,6 +147,34 @@ fn strip_cc_1m_suffix(raw: &str) -> &str {
 }
 
 impl ApiKeyAuthRecord {
+    pub fn valid_key_policy(&self) -> bool {
+        match self.key_mode {
+            KeyMode::Standard => self.image_billing.is_none(),
+            KeyMode::ImageOnly => {
+                let bound = match self.policy_str("pool_binding_mode") {
+                    Some("strict_pool") => self
+                        .policy_str("default_pool_id")
+                        .is_some_and(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id)),
+                    Some(IMAGE_ALL_RESOURCES) => {
+                        self.policy_str("default_pool_id").is_none()
+                            && self.allowed_pool_ids.is_empty()
+                    }
+                    _ => false,
+                };
+                bound
+                    && (1..=200).contains(&self.allowed_models.len())
+                    && self.allowed_models.iter().all(|id| {
+                        gateway_ir::resolve_image_model(id)
+                            .is_some_and(|spec| spec.id == id.as_str())
+                    })
+                    && self
+                        .image_billing
+                        .as_ref()
+                        .is_some_and(|billing| billing.valid_for(&self.allowed_models))
+            }
+        }
+    }
+
     pub fn is_master_or_admin_role(&self) -> bool {
         self.id.as_str() == "__master__"
             || self.role.eq_ignore_ascii_case("master")
@@ -738,13 +836,11 @@ pub const CAP_PROMPT_SPEC_V1: &str = "prompt_spec_v1";
 /// CRAG `caller_cwd` capability (legacy `"caller_cwd"` or V6 passthrough `"caller_cwd_env_passthrough_v1"`).
 pub const CAP_CALLER_CWD: &str = "caller_cwd";
 pub const CAP_CALLER_CWD_ENV_PASSTHROUGH_V1: &str = "caller_cwd_env_passthrough_v1";
-/// CRAG aligns `# Memory` (`system[3]`) to `caller_cwd` rather than legacy slot `effective_work_root`.
-pub const CAP_CALLER_CWD_MEMORY_ALIGN_V1: &str = "caller_cwd_memory_align_v1";
+pub use vm2_schedcfg::claude::{
+    CAP_CALLER_CWD_MEMORY_ALIGN_V1, CAP_CALLER_PATHS_VERBATIM_V1, CAP_REQUEST_CACHE_TTL_NONE,
+};
 /// CRAG `/internal/v1/messages/count_tokens` `prompt_spec` + `builtin_task_kind` system-assembly capability.
 pub const CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1: &str = "crag_count_tokens_prompt_spec_v1";
-/// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only;
-/// dofastted/crag#119). Older kernels reject `"none"` with HTTP 400, so this gate is mandatory.
-pub const CAP_REQUEST_CACHE_TTL_NONE: &str = "request_cache_ttl_none";
 
 /// Which CRAG rolling-compat `body.crag_*` fields a Claude slot kernel accepts
 /// (Rust parity of Node `gateCragBody` in `src/lib/transport/go-worker-client.mjs`).
@@ -826,32 +922,46 @@ impl VmRuntimeRecord {
             || runtime.get(CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1) == Some(&true)
     }
 
-    /// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in its record
-    /// or live per-node `runtime_capabilities` (safe to send `cache_ttl: "none"`).
-    /// Non-CRAG slots always return `false`.
+    // A rolling install can be ahead of the running worker. Even an empty worker list
+    // produces explicit false entries for these gates. Only an absent report falls back.
+    fn crag_worker_supports(&self, runtime: &BTreeMap<String, bool>, cap: &str) -> bool {
+        if !self.dataplane.eq_ignore_ascii_case("crag") {
+            return false;
+        }
+        if runtime.is_empty() {
+            return self.has_kernel_capability(cap);
+        }
+        runtime.get(cap) == Some(&true)
+    }
+
+    /// Older CRAG workers reject `cache_ttl: "none"` with HTTP 400.
     pub fn supports_request_cache_ttl_none_with_runtime(
         &self,
         runtime: &BTreeMap<String, bool>,
     ) -> bool {
-        if !self.dataplane.eq_ignore_ascii_case("crag") {
-            return false;
-        }
-        self.has_kernel_capability(CAP_REQUEST_CACHE_TTL_NONE)
-            || runtime.get(CAP_REQUEST_CACHE_TTL_NONE) == Some(&true)
+        self.crag_worker_supports(runtime, CAP_REQUEST_CACHE_TTL_NONE)
     }
 
-    /// True when this CRAG slot advertises `caller_cwd_memory_align_v1` in its record or live
-    /// `runtime_capabilities`, meaning same-OS under-home requests already receive the caller's
+    /// True when same-OS under-home requests already receive the caller's
     /// exact `# Memory` path verbatim from CRAG and need no legacy memory reverse aliases.
     pub fn supports_caller_cwd_memory_align_with_runtime(
         &self,
         runtime: &BTreeMap<String, bool>,
     ) -> bool {
-        if !self.dataplane.eq_ignore_ascii_case("crag") {
-            return false;
-        }
-        self.has_kernel_capability(CAP_CALLER_CWD_MEMORY_ALIGN_V1)
-            || runtime.get(CAP_CALLER_CWD_MEMORY_ALIGN_V1) == Some(&true)
+        self.crag_worker_supports(runtime, CAP_CALLER_CWD_MEMORY_ALIGN_V1)
+    }
+
+    /// True only when the running CRAG worker itself reported `caller_paths_verbatim_v1` in its
+    /// live health (vm2api#4806). Unlike [`Self::crag_worker_supports`] there is no fallback to the
+    /// installed `kernel_capabilities`: an install can be ahead of the worker (#4718), and an old
+    /// worker still re-roots a cross-OS cwd itself, so an unknown worker is treated as old.
+    /// `runtime` must be the worker's fresh report (`NodeMutable::fresh_worker_capabilities`).
+    pub fn supports_caller_paths_verbatim_with_runtime(
+        &self,
+        runtime: &BTreeMap<String, bool>,
+    ) -> bool {
+        self.dataplane.eq_ignore_ascii_case("crag")
+            && runtime.get(CAP_CALLER_PATHS_VERBATIM_V1) == Some(&true)
     }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.
@@ -1012,7 +1122,7 @@ pub struct RoutingSnapshot {
     pub raw: serde_json::Value,
 }
 
-/// 78-column `usage_logs` row aligned 1:1 with `src/lib/db/pg/pg-log-writer.mjs` (`USAGE_LOG_COLUMN_SPECS`).
+/// `usage_logs` row, including the immutable image settlement when present.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageLogRow {
     pub id: String,
@@ -1086,6 +1196,7 @@ pub struct UsageLogRow {
     pub vm_owner_user_id: Option<String>,
     pub image_model: Option<String>,
     pub image_usage: Option<String>,
+    pub image_billing_snapshot: Option<serde_json::Value>,
     pub image_input_tokens: i64,
     pub image_output_tokens: i64,
     pub image_cost: Option<f64>,

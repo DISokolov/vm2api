@@ -19,6 +19,13 @@ pub const MISSING_TENANT_SENTINEL: &str = "__missing_tenant_id__";
 /// Receiver of an accepted request-log mode ([`UsageDeps::mode_sink`]).
 pub type ModeSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+pub struct LogLimits {
+    pub retain_days: f64,
+    pub debug_retain_days: f64,
+    pub max_mb: f64,
+    pub debug_body_chars: usize,
+}
+
 /// What the P4 handlers need from the rest of vm2d.
 pub struct UsageDeps {
     pub store: Store,
@@ -28,6 +35,8 @@ pub struct UsageDeps {
     pub cache: Arc<crate::swr::PanelCache>,
     /// In-flight and just-finished requests (`getCacheRuntime().liveLogs`).
     pub live: Arc<crate::live_logs::LiveLogs>,
+    /// Real-time SSE hub for `GET /api/panel/usage-logs/stream`.
+    pub log_stream: Arc<crate::usage_log_stream::UsageLogStreamHub>,
     /// Aggregator idle state (`localUsageDirty` / `lastReconcileAt`).
     pub agg: Arc<crate::aggregator::AggState>,
     /// `requestLog.mode` (`off` / `normal` / `debug`).
@@ -35,6 +44,7 @@ pub struct UsageDeps {
     /// FIX1: where an accepted mode also goes (vm2d: the data plane's request logger). Node has one
     /// `requestLog` object, so a panel `logging.mode` change also switches what gets written.
     pub mode_sink: std::sync::OnceLock<ModeSink>,
+    pub log_limits: std::sync::OnceLock<Box<dyn Fn() -> LogLimits + Send + Sync>>,
     /// `_totalRowsCache` (pg_class estimate, 30 s).
     total_rows: parking_lot::Mutex<(Option<i64>, i64)>,
     /// Prices for `pricing/reprice` (vm2d wires the dataplane price catalog; `None` → 503).
@@ -46,6 +56,8 @@ pub struct UsageDeps {
     pub usage_cache_stats: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
     /// Optional Codex kernel supervisor metrics hook (`{ codex_runtime, codex_kernel_supervisor, codex_kernel_shared }`).
     pub codex_metrics: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
+    /// Optional live PG request-log writer stats hook (`pg_log_writer` in `request-logs` snapshot).
+    pub pg_log_writer_stats: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
 }
 
 /// Persisted cost columns of one row (`costColumnsFromUsage(...)` result, pricing.mjs:553-593).
@@ -74,7 +86,23 @@ pub trait PriceEngine: Send + Sync {
 
 impl UsageDeps {
     pub fn new(store: Store) -> Self {
+        Self::with_stream_config(
+            store,
+            crate::usage_log_stream::UsageLogStreamConfig::default(),
+        )
+    }
+
+    pub fn with_stream_config(
+        store: Store,
+        stream_cfg: crate::usage_log_stream::UsageLogStreamConfig,
+    ) -> Self {
         let clock_store = store.clone();
+        let live = Arc::new(crate::live_logs::LiveLogs::new());
+        let log_stream = crate::usage_log_stream::UsageLogStreamHub::new(
+            store.clone(),
+            Arc::clone(&live),
+            stream_cfg,
+        );
         Self {
             muted_error_classes: parking_lot::RwLock::new(
                 vm2_core::errors::class::DEFAULT_MUTED_ERROR_CLASSES
@@ -85,15 +113,18 @@ impl UsageDeps {
             cache: Arc::new(crate::swr::PanelCache::new(Arc::new(move || {
                 clock_store.now_ms()
             }))),
-            live: Arc::new(crate::live_logs::LiveLogs::new()),
+            live,
+            log_stream,
             agg: Arc::new(crate::aggregator::AggState::new()),
             mode: parking_lot::RwLock::new("normal".into()),
             mode_sink: std::sync::OnceLock::new(),
+            log_limits: std::sync::OnceLock::new(),
             total_rows: parking_lot::Mutex::new((None, 0)),
             price_engine: None,
             reprice_running: std::sync::atomic::AtomicBool::new(false),
             usage_cache_stats: parking_lot::RwLock::new(None),
             codex_metrics: parking_lot::RwLock::new(None),
+            pg_log_writer_stats: parking_lot::RwLock::new(None),
             store,
         }
     }

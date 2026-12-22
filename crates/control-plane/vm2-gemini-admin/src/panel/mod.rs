@@ -136,6 +136,8 @@ pub struct GeminiPanelDeps {
     /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
     pub inventory_swr_ms: Option<i64>,
     pub clock: Clock,
+    /// Optional container-side Cloud Code Assist validation URL probe config (None = production defaults).
+    pub validation_probe: Option<crate::validation_probe::ValidationProbeConfig>,
 }
 
 impl GeminiPanelDeps {
@@ -183,6 +185,7 @@ impl GeminiPanelDeps {
             control_plane_version: None,
             inventory_swr_ms: None,
             clock,
+            validation_probe: None,
         }
     }
 }
@@ -287,6 +290,9 @@ pub struct GeminiPanel {
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
     /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
+    /// Recovered verification / appeal URLs per environment id (helps container-only upgrades).
+    pub(crate) resolved_action_urls:
+        Mutex<HashMap<String, crate::validation_probe::CachedActionUrls>>,
 }
 
 impl GeminiPanel {
@@ -302,6 +308,7 @@ impl GeminiPanel {
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
+            resolved_action_urls: Mutex::new(HashMap::new()),
         }
     }
 
@@ -429,7 +436,10 @@ impl GeminiPanel {
             &req.path,
             body,
             self.deps.control_plane_version.as_deref(),
-            |op, body| async move { maint.call(op, body).await },
+            |op, body| {
+                let maint = Arc::clone(&maint);
+                async move { maint.call(op, body).await }
+            },
         )
         .await;
         PanelAnswer::json(answer.status, answer.body)
@@ -485,16 +495,26 @@ pub(crate) fn quota_status_unknown(
         .and_then(crate::jsv::date_parse)
         .filter(|t| t.is_finite())
         .map(|t| t as i64);
-    let snapshot_state = match at {
-        None => "unknown",
-        Some(t) if t > now_ms => "unknown",
-        Some(t)
-            if now_ms - t > STALE_AFTER_MS
-                || matches!(get("state"), Some("error" | "reauth_required")) =>
-        {
+    let unprobeable =
+        vm2_catalog::gemini_policy::quota_admission::is_gemini_quota_unprobeable(account);
+    let snapshot_state = if unprobeable {
+        if matches!(get("state"), Some("error" | "reauth_required")) {
             "stale"
+        } else {
+            "fresh"
         }
-        Some(_) => "fresh",
+    } else {
+        match at {
+            None => "unknown",
+            Some(t) if t > now_ms => "unknown",
+            Some(t)
+                if now_ms - t > STALE_AFTER_MS
+                    || matches!(get("state"), Some("error" | "reauth_required")) =>
+            {
+                "stale"
+            }
+            Some(_) => "fresh",
+        }
     };
     let mut models: Vec<String> = Vec::new();
     for m in enabled {
@@ -503,11 +523,24 @@ pub(crate) fn quota_status_unknown(
         }
     }
     let mut out = serde_json::Map::new();
-    out.insert("state".into(), Value::from("unknown"));
+    out.insert(
+        "state".into(),
+        Value::from(if unprobeable {
+            "unprobeable"
+        } else {
+            "unknown"
+        }),
+    );
+    if unprobeable {
+        out.insert("probe_supported".into(), Value::Bool(false));
+    }
     out.insert("model_count".into(), Value::from(models.len()));
     out.insert("exhausted_models".into(), Value::Array(Vec::new()));
-    out.insert("unknown_count".into(), Value::from(models.len()));
-    if !models.is_empty() {
+    out.insert(
+        "unknown_count".into(),
+        Value::from(if unprobeable { 0 } else { models.len() }),
+    );
+    if !unprobeable && !models.is_empty() {
         out.insert(
             "unknown_models".into(),
             Value::Array(models.into_iter().map(Value::from).collect()),

@@ -28,6 +28,7 @@ http-body-util.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
+scheduler-proto.workspace = true
 scrypt.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -62,6 +63,7 @@ vm2-cluster.workspace = true
 # external dependency).
 gateway-ir.workspace = true
 gateway-sanitize.workspace = true
+gateway-store.workspace = true
 vm2-sched-helpers.workspace = true
 # P10: `hasCredentialPresence` for the /usage credential mode (workspace crate).
 vm2-oauth.workspace = true
@@ -73,6 +75,3 @@ libc.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-gateway-store.workspace = true

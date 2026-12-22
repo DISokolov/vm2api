@@ -24,6 +24,7 @@ use http_body_util::BodyExt;
 use scheduler_proto::PoolBindingMode;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
 pub(crate) fn rendered_to_axum_response(
@@ -54,6 +55,32 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
+/// Context for one structured `warn!` per pre-commit failure in [`handle_unified_http_inner`].
+/// These 504s return before `UnifiedRequestContext` exists, so no usage/attempt row is written
+/// for them; without this log an operator cannot tell whether a request arrived or where it stalled.
+struct PreCommitFailureLog<'a> {
+    request_id: &'a str,
+    path: String,
+    content_length: Option<u64>,
+    bytes_read: Arc<AtomicU64>,
+    ingress_started_at: std::time::Instant,
+}
+
+impl PreCommitFailureLog<'_> {
+    fn emit(&self, stage: &'static str, error_code: &'static str) {
+        warn!(
+            request_id = %self.request_id,
+            path = %self.path,
+            content_length = self.content_length,
+            bytes_read = self.bytes_read.load(Ordering::Relaxed),
+            stage = %stage,
+            elapsed_ms = self.ingress_started_at.elapsed().as_millis() as u64,
+            error_code = %error_code,
+            "pre-commit failure before upstream dispatch"
+        );
+    }
+}
+
 pub(crate) fn is_body_length_limit_error(err: &axum::Error) -> bool {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
@@ -67,13 +94,17 @@ pub(crate) fn is_body_length_limit_error(err: &axum::Error) -> bool {
         .contains("length limit exceeded")
 }
 
-pub(crate) fn body_read_error_response(proto: WireProtocol, err: axum::Error) -> Response {
+pub(crate) fn body_read_error_response(
+    proto: WireProtocol,
+    err: axum::Error,
+    limit: usize,
+) -> Response {
     if is_body_length_limit_error(&err) {
         localized_error_response(
             proto,
             413,
             "payload_too_large",
-            format!("request body error: {err}"),
+            format!("request body error: {err} (limit: {limit} bytes)"),
         )
     } else {
         localized_error_response(
@@ -109,6 +140,41 @@ pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
         return CompactString::from(incoming);
     }
     CompactString::from(uuid::Uuid::new_v4().to_string())
+}
+
+/// Keep client-facing correlation separate from the immutable identity used
+/// by scheduling, cancellation, quota and PG logs. Internal retries keep it.
+pub(crate) struct IngressIdentity {
+    pub(crate) id: CompactString,
+    correlation: CompactString,
+}
+
+impl IngressIdentity {
+    pub(crate) fn new(headers: &mut http::HeaderMap) -> Self {
+        headers.remove("x-kin-ingress-id");
+        let correlation = resolve_request_id(headers);
+        let id = if headers.contains_key("x-request-id") {
+            CompactString::from(uuid::Uuid::new_v4().to_string())
+        } else {
+            correlation.clone()
+        };
+        Self { id, correlation }
+    }
+
+    pub(crate) async fn finish(self, mut response: Response, proto: WireProtocol) -> Response {
+        if response.extensions().get::<NodeProxiedResponse>().is_some() {
+            return response;
+        }
+        if let Ok(id) = HeaderValue::from_str(&self.id) {
+            // The agent transport can echo the server id. Restore the public
+            // correlation header without overwriting a provider's own id.
+            if self.correlation != self.id && response.headers().get("x-request-id") == Some(&id) {
+                response.headers_mut().remove("x-request-id");
+            }
+            response.headers_mut().insert("x-kin-ingress-id", id);
+        }
+        stamp_dataplane_response(response, Some(proto), &self.correlation).await
+    }
 }
 
 /// Largest error body [`stamp_dataplane_response`] will buffer to backfill `error.request_id`.
@@ -201,14 +267,22 @@ pub(crate) async fn stamp_dataplane_response(
 pub(crate) async fn handle_unified_http(
     state: &GatewayHttpState,
     endpoint_kind: InboundEndpointKind,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
     let proto = endpoint_kind.wire_protocol();
-    let req_id = resolve_request_id(req.headers());
-    let resp =
-        handle_unified_http_inner(state, endpoint_kind, proto, req_id.clone(), req, inflight).await;
-    stamp_dataplane_response(resp, Some(proto), req_id.as_str()).await
+    let ingress = IngressIdentity::new(req.headers_mut());
+    // Keep the large inference future off the router stack, including internal rewrites.
+    let resp = Box::pin(handle_unified_http_inner(
+        state,
+        endpoint_kind,
+        proto,
+        ingress.id.clone(),
+        req,
+        inflight,
+    ))
+    .await;
+    ingress.finish(resp, proto).await
 }
 
 async fn handle_unified_http_inner(
@@ -219,6 +293,15 @@ async fn handle_unified_http_inner(
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    if tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG) {
+        let timing = req
+            .extensions()
+            .get::<super::CredentialTiming>()
+            .copied()
+            .unwrap_or_default();
+        tracing::debug!(target: "gateway_dispatch::http", request_id = %req_id,
+            credentials_us = timing.checked_us, lookup_us = timing.lookup_us);
+    }
     let is_explicit_gap = crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(
         req.uri().path(),
         req.headers(),
@@ -262,8 +345,14 @@ async fn handle_unified_http_inner(
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false);
     let diag_deadline_ms =
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, true);
-    let ingress_started_at = std::time::Instant::now();
-    let ingress_started_tokio = tokio::time::Instant::now();
+    // Credential inspection is part of the existing shared pre-commit budget.
+    let super::IngressStart(ingress_started_at, ingress_started_tokio) = req
+        .extensions()
+        .get::<super::IngressStart>()
+        .copied()
+        .unwrap_or_else(|| {
+            super::IngressStart(std::time::Instant::now(), tokio::time::Instant::now())
+        });
     let ordinary_deadline =
         ingress_started_tokio + std::time::Duration::from_millis(ordinary_deadline_ms);
 
@@ -278,17 +367,30 @@ async fn handle_unified_http_inner(
         crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, body_ceiling)
     };
     let (mut parts, body) = req.into_parts();
+    let failure_log = PreCommitFailureLog {
+        request_id: req_id.as_str(),
+        path: parts.uri.path().to_owned(),
+        content_length: parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok()),
+        bytes_read: Arc::new(AtomicU64::new(0)),
+        ingress_started_at,
+    };
 
     // Authenticate pin-header requests before body read so verified master diagnostics requests
     // preserve the configured diagnostics budget (>55s) across body read and quota/conc gates,
     // while unauthenticated or non-master pin requests remain strictly capped at 55s.
     let mut pre_auth_deadline_ms = ordinary_deadline_ms;
     let mut pre_auth_deadline = ordinary_deadline;
-    let mut pre_verified_api_key: Option<ApiKeyAuthRecord> = None;
+    let mut pre_verified_api_key = parts.extensions.get::<ApiKeyAuthRecord>().cloned();
     if diag_deadline_ms > ordinary_deadline_ms
         && gateway_upstream::extract_pinned_vm_id(&parts.headers).is_some()
     {
-        if let Some(raw_key) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri)) {
+        if pre_verified_api_key.is_none()
+            && let Some(raw_key) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
+        {
             match tokio::time::timeout_at(
                 ordinary_deadline,
                 dp.auth_store.authenticate_api_key(&raw_key),
@@ -296,15 +398,11 @@ async fn handle_unified_http_inner(
             .await
             {
                 Ok(Ok(Some(rec))) => {
-                    if gateway_upstream::is_panel_diagnostics_request(&rec, &parts.headers) {
-                        pre_auth_deadline_ms = diag_deadline_ms;
-                        pre_auth_deadline = ingress_started_tokio
-                            + std::time::Duration::from_millis(diag_deadline_ms);
-                    }
                     pre_verified_api_key = Some(rec);
                 }
                 Ok(_) => {}
                 Err(_) => {
+                    failure_log.emit("auth", "gateway_timeout");
                     return localized_error_response(
                         proto,
                         504,
@@ -316,8 +414,25 @@ async fn handle_unified_http_inner(
                 }
             }
         }
+        if pre_verified_api_key
+            .as_ref()
+            .is_some_and(|rec| gateway_upstream::is_panel_diagnostics_request(rec, &parts.headers))
+        {
+            pre_auth_deadline_ms = diag_deadline_ms;
+            pre_auth_deadline =
+                ingress_started_tokio + std::time::Duration::from_millis(diag_deadline_ms);
+        }
     }
 
+    // Count wire bytes as they arrive: on timeout the `to_bytes` future is dropped with its buffer.
+    let bytes_read = Arc::clone(&failure_log.bytes_read);
+    let body = Body::new(body.map_frame(move |frame| {
+        if let Some(data) = frame.data_ref() {
+            bytes_read.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        frame
+    }));
+    tracing::debug!(target: "gateway_dispatch::read_start", request_id = %req_id);
     let raw_bytes = match tokio::time::timeout_at(
         pre_auth_deadline,
         axum::body::to_bytes(body, body_limit),
@@ -326,9 +441,10 @@ async fn handle_unified_http_inner(
     {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
-            return body_read_error_response(proto, e);
+            return body_read_error_response(proto, e, body_limit);
         }
         Err(_) => {
+            failure_log.emit("reading_body", "gateway_timeout");
             return localized_error_response(
                 proto,
                 504,
@@ -340,6 +456,7 @@ async fn handle_unified_http_inner(
         }
     };
 
+    tracing::debug!(target: "gateway_dispatch::body_read", request_id = %req_id);
     let plain_bytes =
         match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
             Ok(b) => b,
@@ -369,6 +486,7 @@ async fn handle_unified_http_inner(
             }
         };
 
+    tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
     if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
@@ -384,65 +502,13 @@ async fn handle_unified_http_inner(
         {
             let enabled = to_enabled_target_platforms(state.dataplane_platforms);
             if !enabled.allows_family_or_api(fam, enabled.api) {
-                let mut gemini_key_override = false;
-                if enabled.gemini {
-                    if let Some(ref rec) = pre_verified_api_key {
-                        gemini_key_override = gateway_upstream::classify_model_family_for_request(
-                            &endpoint_kind,
-                            &model_probe,
-                            rec,
-                            None,
-                            &routing_snap.raw,
-                        )
-                        .is_some_and(|(resolved_fam, _)| {
-                            enabled.allows_family_or_api(resolved_fam, enabled.api)
-                        });
-                    } else if let Some(raw_tok) =
-                        extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
-                    {
-                        match tokio::time::timeout_at(
-                            pre_auth_deadline,
-                            dp.auth_store.authenticate_api_key(&raw_tok),
-                        )
-                        .await
-                        {
-                            Ok(Ok(Some(rec))) => {
-                                gemini_key_override =
-                                    gateway_upstream::classify_model_family_for_request(
-                                        &endpoint_kind,
-                                        &model_probe,
-                                        &rec,
-                                        None,
-                                        &routing_snap.raw,
-                                    )
-                                    .is_some_and(
-                                        |(resolved_fam, _)| {
-                                            enabled.allows_family_or_api(resolved_fam, enabled.api)
-                                        },
-                                    );
-                            }
-                            Ok(_) => {}
-                            Err(_) => {
-                                return localized_error_response(
-                                    proto,
-                                    504,
-                                    "gateway_timeout",
-                                    format!(
-                                        "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during pre-auth platform check"
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-                if !gemini_key_override {
-                    let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                    return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
-                }
+                let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+                return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
             }
         }
     }
 
+    tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
     let consume_rpm = !endpoint_kind.is_count_tokens();
     let (api_key, rpm_reservation) = match authenticate_and_gate_quota_inner(
         dp,
@@ -459,13 +525,21 @@ async fn handle_unified_http_inner(
             ),
         )),
         pre_verified_api_key,
+        super::KeyOperation::Other,
+        Some(req_id.as_str()),
     )
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => {
+            if resp.status() == StatusCode::GATEWAY_TIMEOUT {
+                failure_log.emit("auth", "gateway_timeout");
+            }
+            return resp;
+        }
     };
 
+    tracing::debug!(target: "gateway_dispatch::admitted", request_id = %req_id);
     let panel_diagnostics =
         gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
     let keepalive_plan = gateway_upstream::plan_pre_commit_keepalive(
@@ -504,6 +578,7 @@ async fn handle_unified_http_inner(
 
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let inflight = Arc::new(inflight);
+    tracing::debug!(target: "gateway_dispatch::conc_start", request_id = %req_id);
     let conc_permit = if tokio::time::Instant::now() >= req_deadline {
         if let Some(reservation) = rpm_reservation {
             rollback_rpm_bounded(
@@ -515,6 +590,7 @@ async fn handle_unified_http_inner(
             )
             .await;
         }
+        failure_log.emit("concurrency", "gateway_timeout");
         return localized_error_response(
             proto,
             504,
@@ -555,6 +631,7 @@ async fn handle_unified_http_inner(
                     )
                     .await;
                 }
+                failure_log.emit("concurrency", "gateway_timeout");
                 return localized_error_response(
                     proto,
                     504,
@@ -567,6 +644,7 @@ async fn handle_unified_http_inner(
         }
     };
 
+    tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
     // P0-12: `image-model-bridge` — when Chat Completions or Responses requests a known
     // `gpt-image-*` model on a non-API key, serve through the unified `/v1/images/*` pipeline
     // and render the result back in the caller's protocol (non-streaming JSON or SSE).
@@ -616,8 +694,9 @@ async fn handle_unified_http_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    tracing::debug!(target: "gateway_dispatch::context_start", request_id = %req_id);
     let u_ctx = UnifiedRequestContext {
-        request_id: req_id.clone(),
+        request_id: req_id,
         endpoint_kind,
         method: parts.method.as_str().to_owned(),
         path: parts.uri.path().to_owned(),
@@ -632,10 +711,10 @@ async fn handle_unified_http_inner(
     let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
         Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
     let failover = Arc::clone(&dp.failover);
-    let pre_commit_keepalive = keepalive_plan.is_some();
+    let pre_commit_keepalive = keepalive_plan.as_ref().map(|plan| plan.committed.clone());
     let exec = async move {
         failover
-            .execute_unified_with_options(
+            .execute_unified_with_keepalive(
                 u_ctx,
                 Some(ingress_started_at),
                 Some(req_deadline_std),
@@ -980,6 +1059,8 @@ where
         _ = tokio::time::sleep(plan.delay) => {}
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
+    plan.committed
+        .store(true, std::sync::atomic::Ordering::Release);
     let _ = tx.try_send(plan.frame.clone());
     tokio::spawn(async move {
         let interval = plan.interval.max(std::time::Duration::from_millis(1));

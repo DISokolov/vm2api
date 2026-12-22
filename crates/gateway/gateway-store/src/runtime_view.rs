@@ -12,7 +12,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,6 +109,8 @@ struct RuntimeViewInner {
     vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
     vm_sigs: DashMap<PathBuf, FileStatSig>,
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
+    /// Risk scope views by node key, replaced whole by every topology sync.
+    scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
     watched_dirs: Mutex<HashSet<PathBuf>>,
     /// Parent dirs of newly cached files waiting for an inotify watch. They are registered off
@@ -154,6 +156,7 @@ impl RuntimeViewStore {
             vm_db_states: DashMap::new(),
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
+            scope_accounts: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
             pending_watch_dirs: Mutex::new(HashSet::new()),
@@ -502,6 +505,17 @@ impl Drop for RuntimeViewStore {
     }
 }
 
+impl RuntimeViewStore {
+    pub fn has_scope_accounts(&self) -> bool {
+        !self.inner.scope_accounts.load().is_empty()
+    }
+
+    /// Publish the risk scope view of every slot account, keyed by node key.
+    pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
+        self.inner.scope_accounts.store(Arc::new(accounts));
+    }
+}
+
 impl FleetSnapshotStore for RuntimeViewStore {
     fn routing(&self) -> Arc<RoutingSnapshot> {
         self.inner.routing.load_full()
@@ -544,6 +558,10 @@ impl FleetSnapshotStore for RuntimeViewStore {
 
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
         self.read_file_cached(path)
+    }
+
+    fn scope_account(&self, node_key: &str) -> Option<Arc<serde_json::Value>> {
+        self.inner.scope_accounts.load().get(node_key).cloned()
     }
 }
 
@@ -618,14 +636,13 @@ impl RuntimeViewInner {
     }
 
     fn reload_routing_inner(&self, force: bool) {
+        // A watcher that read the previous file must not publish it after a panel save.
+        let mut previous = self.routing_sig.lock();
         let Some(sig) = FileStatSig::from_path(&self.routing_file) else {
             return;
         };
-        if !force {
-            let prev = self.routing_sig.lock();
-            if *prev == Some(sig) {
-                return;
-            }
+        if !force && *previous == Some(sig) {
+            return;
         }
         let Ok(raw_text) = fs::read_to_string(&self.routing_file) else {
             return;
@@ -634,7 +651,7 @@ impl RuntimeViewInner {
             return;
         };
         let version = self.routing_version.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.routing_sig.lock() = Some(sig);
+        *previous = Some(sig);
         let inherited_dataplane_changed = inherited_kernel_dataplane(&self.routing.load().raw)
             != inherited_kernel_dataplane(&parsed);
         self.routing.store(Arc::new(RoutingSnapshot {
@@ -642,6 +659,7 @@ impl RuntimeViewInner {
             loaded_at_ms: current_time_ms(),
             raw: parsed,
         }));
+        drop(previous);
         if inherited_dataplane_changed {
             // VM records that omit `dataplane` inherit `routing.inference.dataplane`: re-parse them.
             self.vm_sigs.clear();
@@ -2372,6 +2390,72 @@ mod tests {
             legacy_kvm.slot_work_root.as_deref(),
             Some("/home/kvmdev/work")
         );
+    }
+
+    /// #4806 fixture (synthetic, de-identified): a KVM CRAG slot created as "macOS (Apple 真机)".
+    /// Only a recorded CRAG >= 6.0.34 resolves to Darwin; a missing version and a recorded
+    /// <= 6.0.33 both stay Linux (#4560 fail-safe) and are indistinguishable here. Docker and
+    /// plain Linux records are controls.
+    #[test]
+    fn parse_vm_runtime_record_kvm_macos_choice_os_depends_only_on_recorded_version() {
+        use serde_json::json;
+        let root = Path::new("/tmp");
+        let parse = |raw| parse_vm_runtime_record(root, &raw, &json!({})).unwrap();
+        let kvm_mac = |extra: serde_json::Value| {
+            let mut v = json!({
+                "id": "vm-4806",
+                "dataplane": "crag",
+                "runtime": { "type": "kvm" },
+                "computer_os": "macos",
+                "fingerprint": { "username": "slotuser" },
+                "machine_profile": { "os_family": "darwin", "username": "slotuser" }
+            });
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            v
+        };
+
+        for (label, extra) in [
+            ("no version metadata", json!({})),
+            (
+                "crag <= 6.0.33",
+                json!({ "kernel_installation": { "version": "6.0.33" } }),
+            ),
+        ] {
+            let rec = parse(kvm_mac(extra));
+            assert_eq!(rec.slot_os_family.as_deref(), Some("linux"), "{label}");
+            assert_eq!(
+                rec.slot_guest_home.as_deref(),
+                Some("/home/slotuser"),
+                "{label}"
+            );
+            assert_eq!(
+                rec.slot_work_root.as_deref(),
+                Some("/home/slotuser/work"),
+                "{label}"
+            );
+        }
+
+        let new_kvm = parse(kvm_mac(
+            json!({ "kernel_installation": { "version": "6.0.41" } }),
+        ));
+        assert_eq!(new_kvm.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            new_kvm.slot_work_root.as_deref(),
+            Some(concat!("/", "Users", "/slotuser/work"))
+        );
+
+        let docker = parse(kvm_mac(json!({ "runtime": { "type": "docker" } })));
+        assert_eq!(docker.slot_os_family.as_deref(), Some("darwin"));
+
+        let plain_linux = parse(json!({
+            "id": "vm-4806-linux",
+            "dataplane": "crag",
+            "runtime": { "type": "kvm" },
+            "fingerprint": { "username": "slotuser" }
+        }));
+        assert_eq!(plain_linux.slot_os_family.as_deref(), Some("linux"));
     }
 
     #[test]

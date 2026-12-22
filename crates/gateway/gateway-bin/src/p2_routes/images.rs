@@ -2,7 +2,7 @@
 //! including the independent Gemini-images failover chain and Codex-images SSE/JSON dispatch.
 
 use super::{
-    ActionAcquireSpec, ActionBillingLogSpec, CodexAccountOpSpec, ImageBridgeRendered,
+    ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, CodexAccountOpSpec, ImageBridgeRendered,
     MAX_ACTION_RESPONSE_BYTES, acquire_action_conc_and_recheck_quota, action_failure_report,
     body_has_gif_data_url, build_action_acquire_request, canonicalize_gemini_image_model,
     classify_action_failed_node, codex_vm_is_free_plan, desensitize_action_terminal_outcome,
@@ -13,7 +13,7 @@ use super::{
     materialize_images_request_body, normalize_gemini_image_outbound_body,
     normalize_image_edit_body, parse_json_object_or_400, parse_retry_after_header,
     prepare_redacted_action_body, read_decompressed_request_parts, record_action_billing_and_log,
-    render_image_model_answer, run_action_pre_dispatch_with_deadline, schedule_error_to_response,
+    render_image_model_answer, schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
@@ -37,6 +37,83 @@ use scheduler_proto::{ModelFamily, NodeKey, NodeType};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Plan an authenticated Images or restricted Chat/Responses bridge request before admission.
+pub async fn prepare_image_acquire(
+    dp: &GatewayDataPlane,
+    key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    body: &Value,
+    path: &str,
+    request_id: CompactString,
+    deadline: tokio::time::Instant,
+) -> Result<scheduler_proto::AcquireRequest, Response> {
+    use super::image_routes::{ImageRouteError, ImageSnapshot, eligible_image_routes};
+    use gateway_ir::ImageOperation;
+    if crate::proxy::contains_forbidden(body) {
+        return Err(crate::proxy::image_forbidden());
+    }
+    let operation = match path {
+        "/v1/images/generations" => ImageOperation::Generations,
+        "/v1/images/edits" => ImageOperation::Edits,
+        "/v1/chat/completions" | "/v1/responses" => {
+            let protocol = if path == "/v1/responses" {
+                WireProtocol::OpenAiResponses
+            } else {
+                WireProtocol::OpenAiChat
+            };
+            let turn = images_request_from_turn(protocol, body)
+                .map_err(|e| localized_error_response(protocol, 400, e.code, e.message))?;
+            if turn.kind == "edits" {
+                ImageOperation::Edits
+            } else {
+                ImageOperation::Generations
+            }
+        }
+        _ => return Err(crate::proxy::image_forbidden()),
+    };
+    let spec = body
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(gateway_ir::resolve_image_model)
+        .ok_or_else(|| ImageRouteError::ModelDenied.into_response())?;
+    let snapshot = tokio::time::timeout_at(deadline, ImageSnapshot::load(dp, key, headers))
+        .await
+        .map_err(|_| ImageRouteError::PolicyUnavailable.into_response())?
+        .map_err(IntoResponse::into_response)?;
+    let route = eligible_image_routes(key, spec, operation, &snapshot)
+        .map_err(IntoResponse::into_response)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
+    let default_pool = route.chosen_pool_id.as_str();
+    build_action_acquire_request(
+        dp,
+        key,
+        headers,
+        ActionAcquireSpec {
+            request_id,
+            image_route: Some(&route),
+            codex_body: Some(body),
+            attempt_no: 1,
+            model_family: route.family,
+            protocol: "openai.images",
+            model: route.canonical_id,
+            default_pool,
+            jev_downgrade_pool_id: None,
+            exclude_nodes: Vec::new(),
+            transient_tried_nodes: Vec::new(),
+            force_no_queue: false,
+            session_id_override: None,
+            max_wait_ms: Some(
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64,
+            ),
+        },
+    )
+    .map_err(IntoResponse::into_response)
+}
 
 enum ImagesAuthorizedOutcome {
     DirectResponse(Response),
@@ -66,6 +143,9 @@ pub(crate) async fn handle_image_model_bridge(
     started_at: Instant,
     action_deadline: tokio::time::Instant,
 ) -> Response {
+    if !crate::proxy::authorize_key_operation(&api_key, crate::proxy::KeyOperation::Other) {
+        return crate::proxy::image_forbidden();
+    }
     let turn = match images_request_from_turn(proto, &inbound_body) {
         Ok(t) => t,
         Err(err) => {
@@ -163,17 +243,12 @@ pub async fn handle_images(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
     kind: &'static str,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
-    let req_id = crate::proxy::resolve_request_id(req.headers());
-    let resp = handle_images_inner(state, dp, kind, req_id.clone(), req, inflight).await;
-    crate::proxy::stamp_dataplane_response(
-        resp,
-        Some(WireProtocol::OpenAiResponses),
-        req_id.as_str(),
-    )
-    .await
+    let ingress = crate::proxy::IngressIdentity::new(req.headers_mut());
+    let resp = handle_images_inner(state, dp, kind, ingress.id.clone(), req, inflight).await;
+    ingress.finish(resp, WireProtocol::OpenAiResponses).await
 }
 
 async fn handle_images_inner(
@@ -235,7 +310,7 @@ async fn handle_images_inner(
     // BEFORE `authenticate_and_check_quota` / `check_and_incr_rpm` so falling back to Node never double-counts RPM.
     if !state.dataplane_platforms.gemini || !state.dataplane_platforms.codex {
         let mut is_gemini_image_key_peek = false;
-        if !is_gemini_image_model {
+        if raw_model.is_empty() {
             if let Some(raw_tok) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
             {
                 match tokio::time::timeout_at(
@@ -245,6 +320,12 @@ async fn handle_images_inner(
                 .await
                 {
                     Ok(Ok(Some(rec))) => {
+                        if !crate::proxy::authorize_key_operation(
+                            &rec,
+                            crate::proxy::KeyOperation::Other,
+                        ) {
+                            return crate::proxy::image_forbidden();
+                        }
                         is_gemini_image_key_peek =
                             !rec.is_master_session() && rec.effective_group_type() == "gemini";
                     }
@@ -492,6 +573,29 @@ async fn execute_images_authorized(
                 ),
             ));
         }
+        if !api_key.is_master_session() {
+            if let Some(pid) = resolved_explicit_pool.as_deref().filter(|pid| {
+                !scheduler_core::snapshot::IndexedSnapshot::is_builtin_virtual_pool_id(pid)
+            }) {
+                if let Some(pool) = snap
+                    .get_pool(pid)
+                    .filter(|p| p.enabled && p.members.iter().any(|m| m.enabled))
+                {
+                    let has_gemini_member = pool
+                        .members
+                        .iter()
+                        .any(|m| m.enabled && m.node_type == NodeType::GeminiEnv);
+                    if !has_gemini_member {
+                        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                            error_proto,
+                            403,
+                            "gemini_key_required",
+                            format!("Pool '{pid}' does not provide Gemini image access."),
+                        ));
+                    }
+                }
+            }
+        }
         if routing
             .raw
             .get("gemini")
@@ -508,7 +612,7 @@ async fn execute_images_authorized(
         }
 
         let effective_model = canonicalize_gemini_image_model(&raw_model);
-        let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
+        let mut risk = match ActionRisk::admit(
             dp,
             &api_key,
             &parts.headers,
@@ -516,12 +620,10 @@ async fn execute_images_authorized(
             "openai.images",
             &effective_model,
             "__virtual_gemini__",
+            ModelFamily::Gemini,
             &body,
-            action_deadline,
-        )
-        .await
-        {
-            Ok(v) => v,
+        ) {
+            Ok(risk) => risk,
             Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         };
 
@@ -565,30 +667,36 @@ async fn execute_images_authorized(
         )> = None;
         let mut attempts_done: u32 = 0;
 
-        for attempt_idx in 1..=max_attempts {
+        let mut attempt_idx = 0;
+        while attempt_idx < max_attempts {
+            attempt_idx += 1;
             let attempt_rem =
                 action_deadline.saturating_duration_since(tokio::time::Instant::now());
             let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
-            let req_acq = build_action_acquire_request(
+            let req_acq = match build_action_acquire_request(
                 dp,
                 &api_key,
                 &parts.headers,
                 ActionAcquireSpec {
-                    request_id: req_id.clone(),
+                    image_route: None,
+                    request_id: risk.scheduler_request_id(),
                     codex_body: None,
                     attempt_no: attempt_idx as u32,
                     model_family: ModelFamily::Gemini,
                     protocol: "openai.images",
                     model: &effective_model,
                     default_pool: "__virtual_gemini__",
-                    jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
+                    jev_downgrade_pool_id: risk.downgrade_pool_id(),
                     exclude_nodes: hard_exclude_nodes.clone(),
                     transient_tried_nodes: transient_tried_nodes.clone(),
                     force_no_queue: queue_recovered,
                     session_id_override: None,
                     max_wait_ms: Some(attempt_rem_ms),
                 },
-            );
+            ) {
+                Ok(req) => req,
+                Err(err) => return ImagesAuthorizedOutcome::DirectResponse(err.into_response()),
+            };
             let acquired = if let Some(prev_guard) = active_lease.take() {
                 let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                     .as_ref()
@@ -676,6 +784,18 @@ async fn execute_images_authorized(
                 }
             };
 
+            match risk
+                .review(dp, &acquired, &mut active_lease, action_deadline)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    // The reviewed account was never used: the reselection is this attempt.
+                    attempt_idx -= 1;
+                    continue;
+                }
+                Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
+            }
             attempts_done = attempt_idx as u32;
             let node = &acquired.selected_node;
             *node_attempt_counts
@@ -1036,6 +1156,29 @@ async fn execute_images_authorized(
             format!("此密钥仅可调用 {group_type}"),
         ));
     }
+    if !api_key.is_master_session() {
+        if let Some(pid) = resolved_explicit_pool.as_deref().filter(|pid| {
+            !scheduler_core::snapshot::IndexedSnapshot::is_builtin_virtual_pool_id(pid)
+        }) {
+            if let Some(pool) = snap
+                .get_pool(pid)
+                .filter(|p| p.enabled && p.members.iter().any(|m| m.enabled))
+            {
+                let has_codex_member = pool
+                    .members
+                    .iter()
+                    .any(|m| m.enabled && m.node_type == NodeType::CodexVm);
+                if !has_codex_member {
+                    return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                        error_proto,
+                        403,
+                        "pool_unavailable",
+                        format!("Pool '{pid}' has no enabled members for openai image models."),
+                    ));
+                }
+            }
+        }
+    }
     if parsed_from_multipart && body_has_gif_data_url(&body) {
         return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
             error_proto,
@@ -1170,7 +1313,7 @@ async fn execute_images_authorized(
         ));
     }
 
-    let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
+    let mut risk = match ActionRisk::admit(
         dp,
         &api_key,
         &parts.headers,
@@ -1178,12 +1321,10 @@ async fn execute_images_authorized(
         "openai.images",
         &raw_model,
         "__virtual_codex__",
+        ModelFamily::Openai,
         &body,
-        action_deadline,
-    )
-    .await
-    {
-        Ok(v) => v,
+    ) {
+        Ok(risk) => risk,
         Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
     };
 
@@ -1211,10 +1352,10 @@ async fn execute_images_authorized(
                 protocol: "openai.images",
                 model: &raw_model,
                 outbound_body: &outbound,
-                jev_downgrade_pool_id,
                 exclude_nodes: free_excluded_nodes,
                 action_deadline,
             },
+            &mut risk,
         )
         .await
         {
@@ -1241,8 +1382,10 @@ async fn execute_images_authorized(
         let inbound_bg = body.clone();
         let outbound_bg = outbound.clone();
         let mut conc_bg = conc.take();
+        let risk_guard = risk.guard.take();
 
         tokio::spawn(async move {
+            let _risk_guard = risk_guard;
             let mut line_buf: Vec<u8> = Vec::new();
             let mut captured_usage: Option<Value> = None;
             let mut stream_had_error = false;
@@ -1393,10 +1536,10 @@ async fn execute_images_authorized(
                 protocol: "openai.images",
                 model: &raw_model,
                 outbound_body: &outbound,
-                jev_downgrade_pool_id,
                 exclude_nodes: free_excluded_nodes,
                 action_deadline,
             },
+            &mut risk,
         )
         .await
         {

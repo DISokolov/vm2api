@@ -18,6 +18,7 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { fmtNum } from '@/lib/format'
+import { sessionToken } from '@/lib/session'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
@@ -70,7 +71,7 @@ import {
   plaintextFromPayload,
 } from './key-format'
 import { KeyLimitsDialog } from './key-limits-dialog'
-import { keyLimitsPayload, type KeyLimitsDraft } from './key-payload'
+import type { KeyLimitsDraft } from './key-payload'
 import { KeyRevealDialog, type RevealedKey } from './key-reveal-dialog'
 
 // 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载。
@@ -78,16 +79,29 @@ const KeyStatsDialog = lazy(() =>
   import('./key-stats-dialog').then((m) => ({ default: m.KeyStatsDialog }))
 )
 
+async function payload(
+  draft: KeyLimitsDraft,
+  mode: 'create' | 'edit',
+  isAdmin: boolean
+) {
+  const session = sessionToken()
+  const { keyLimitsPayload } = await import('./key-payload')
+  if (session !== sessionToken())
+    throw new Error('登录状态已改变，请重新打开密钥编辑器')
+  return JSON.stringify(keyLimitsPayload(draft, mode, { isAdmin }))
+}
+
 export function KeysPage() {
   const qc = useQueryClient()
   const q = useQuery(apiKeysQueryOptions())
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
   const pools = useQuery({ ...schedulerPoolsQueryOptions(), enabled: isAdmin })
-  const vms = useQuery(vmsListQueryOptions())
-  const vmItems = vms.data?.items || []
   const [createOpen, setCreateOpen] = useState(false)
   const [editId, setEditId] = useState('')
+  const [startImage, setStartImage] = useState(false)
+  const [disableId, setDisableId] = useState('')
+  const [editSnapshot, setEditSnapshot] = useState<ApiKeyItem | null>(null)
   const [statsId, setStatsId] = useState('')
   // 首次打开后保持挂载，关闭动画照常播放。
   const [statsOpened, setStatsOpened] = useState(false)
@@ -127,6 +141,12 @@ export function KeysPage() {
       return next
     })
   const dialogOpen = createOpen || !!editId
+  // 密钥列表本身不展示单台 VM 名称，仅在打开创建/编辑绑定弹窗或密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
+  const vms = useQuery({
+    ...vmsListQueryOptions(),
+    enabled: dialogOpen || !!statsId,
+  })
+  const vmItems = vms.data?.items || []
   const channels = useQuery({
     ...apiEndpointsQueryOptions(),
     enabled: isAdmin && dialogOpen,
@@ -140,21 +160,21 @@ export function KeysPage() {
     enabled: isAdmin && dialogOpen,
   })
   const keys = q.data?.keys || []
-  const editing = keys.find((k) => k.id === editId) || null
+  const editing = editSnapshot
   const rotating = keys.find((k) => k.id === rotateId) || null
   const resetting = keys.find((k) => k.id === resetId) || null
   const refresh = () =>
     Promise.all([
       qc.invalidateQueries({ queryKey: apiKeysQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
+      qc.invalidateQueries({ queryKey: ['panel', 'image-models'] }),
     ])
 
   const create = useMutation({
-    mutationFn: (draft: KeyLimitsDraft) => {
-      const body = keyLimitsPayload(draft, 'create', { isAdmin })
+    mutationFn: async (draft: KeyLimitsDraft) => {
       return api<unknown>('/api/panel/api-keys', {
         method: 'POST',
-        body: JSON.stringify(body),
+        body: await payload(draft, 'create', isAdmin),
       })
     },
     onSuccess: async (data) => {
@@ -171,26 +191,50 @@ export function KeysPage() {
   })
 
   const edit = useMutation({
-    mutationFn: ({ id, draft }: { id: string; draft: KeyLimitsDraft }) =>
-      api(`/api/panel/api-keys/${encodeURIComponent(id)}`, {
+    mutationFn: async ({
+      id,
+      draft,
+    }: {
+      id: string
+      draft: KeyLimitsDraft
+    }) => {
+      return api(`/api/panel/api-keys/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        body: JSON.stringify(keyLimitsPayload(draft, 'edit', { isAdmin })),
-      }),
+        headers: draft.imageVersion
+          ? { 'If-Match': `"${draft.imageVersion}"` }
+          : undefined,
+        body: await payload(draft, 'edit', isAdmin),
+      })
+    },
     onSuccess: async () => {
       toast.success('密钥已更新')
       setEditId('')
       await refresh()
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error) => {
+      toast.error(error.message)
+      if ('code' in error && error.code === 'image_config_conflict')
+        void refresh()
+    },
   })
 
   const toggle = useMutation({
-    mutationFn: ({ id, enable }: { id: string; enable: boolean }) =>
+    mutationFn: ({
+      id,
+      enable,
+      version,
+    }: {
+      id: string
+      enable: boolean
+      version?: string
+    }) =>
       api(`/api/panel/api-keys/${encodeURIComponent(id)}`, {
         method: 'PATCH',
+        headers: version ? { 'If-Match': `"${version}"` } : undefined,
         body: JSON.stringify({ status: enable ? 'active' : 'disabled' }),
       }),
     onSuccess: async (_data, vars) => {
+      setDisableId('')
       toast.success(vars.enable ? '已启用' : '已停用')
       await refresh()
     },
@@ -294,7 +338,13 @@ export function KeysPage() {
       title={VIEW_TITLES.keys}
       description='发给客户端的 sk-vm- 密钥。请求走这张密钥，不要把主控密钥写进环境变量。'
       extra={
-        <Button onClick={() => setCreateOpen(true)}>
+        <Button
+          onClick={() => {
+            create.reset?.()
+            setStartImage(false)
+            setCreateOpen(true)
+          }}
+        >
           <Plus aria-hidden='true' />
           生成密钥
         </Button>
@@ -337,7 +387,11 @@ export function KeysPage() {
           <EmptyState
             reason='尚无密钥。协议密钥只能调 /v1。'
             actionLabel='生成密钥'
-            onAction={() => setCreateOpen(true)}
+            onAction={() => {
+              create.reset()
+              setStartImage(false)
+              setCreateOpen(true)
+            }}
           />
         ) : (
           <Table aria-label='API 密钥列表'>
@@ -366,16 +420,25 @@ export function KeysPage() {
                   onView={() => void openPlain(k, false)}
                   onCopy={() => void openPlain(k, true)}
                   onRotate={(el) => askConfirm(setRotateId, k.id, el)}
-                  onEdit={() => setEditId(k.id)}
+                  onEdit={() => {
+                    edit.reset()
+                    setEditSnapshot(k)
+                    setEditId(k.id)
+                  }}
                   onStats={(el) => {
                     statsReturnFocusRef.current = { el, closing: false }
                     setStatsId(k.id)
                   }}
-                  onToggle={() => {
+                  onToggle={(el) => {
+                    if (k.status !== 'disabled') {
+                      askConfirm(setDisableId, k.id, el)
+                      return
+                    }
                     setRowFlag(setBusyIds, k.id, true)
                     toggle.mutate({
                       id: k.id,
-                      enable: k.status === 'disabled',
+                      enable: true,
+                      version: k.image_config_version,
                     })
                   }}
                   onReset={(el) => askConfirm(setResetId, k.id, el)}
@@ -388,6 +451,9 @@ export function KeysPage() {
       </QueryGate>
       <KeyLimitsDialog
         mode='create'
+        isAdmin={isAdmin}
+        startImage={startImage}
+        saveError={create.error}
         open={createOpen}
         onOpenChange={setCreateOpen}
         pending={create.isPending}
@@ -406,6 +472,14 @@ export function KeysPage() {
       />
       <KeyLimitsDialog
         mode='edit'
+        isAdmin={isAdmin}
+        saveError={edit.error}
+        onReissue={() => {
+          setEditId('')
+          create.reset()
+          setStartImage(editing?.key_mode !== 'image_only')
+          setCreateOpen(true)
+        }}
         open={!!editId}
         onOpenChange={(open) => {
           if (!open) setEditId('')
@@ -429,6 +503,24 @@ export function KeysPage() {
         }}
       />
       <KeyRevealDialog value={revealed} onClose={() => setRevealed(null)} />
+      <ConfirmDialog
+        open={!!disableId}
+        onOpenChange={(open) => {
+          if (!open && !toggle.isPending) setDisableId('')
+        }}
+        returnFocusRef={confirmReturnFocusRef}
+        title={`停用密钥「${keys.find((k) => k.id === disableId)?.name || disableId}」`}
+        desc='停用后使用该密钥的新请求将被拒绝。'
+        confirmText='停用'
+        destructive
+        isLoading={toggle.isPending}
+        handleConfirm={() => {
+          if (disableId && !toggle.isPending) {
+            setRowFlag(setBusyIds, disableId, true)
+            toggle.mutate({ id: disableId, enable: false })
+          }
+        }}
+      />
       {statsOpened ? (
         <Suspense
           fallback={
@@ -454,6 +546,7 @@ export function KeysPage() {
           <KeyStatsDialog
             item={keys.find((k) => k.id === statsId) || null}
             vms={vmItems}
+            vmsLoading={Boolean(statsId) && vms.isPending && !vms.data}
             onOpenChange={(open) => {
               if (!open) {
                 statsReturnFocusRef.current.closing = true
@@ -580,7 +673,7 @@ function KeyRow({
   onRotate: (trigger: HTMLElement | null) => void
   onEdit: () => void
   onStats: (trigger: HTMLElement | null) => void
-  onToggle: () => void
+  onToggle: (trigger: HTMLElement | null) => void
   onReset: (trigger: HTMLElement | null) => void
   onDelete: (trigger: HTMLElement | null) => void
 }) {
@@ -717,7 +810,7 @@ function KeyRow({
               <DropdownMenuItem
                 aria-label={`${active ? '停用' : '启用'}密钥 ${keyLabel}`}
                 disabled={busy}
-                onSelect={onToggle}
+                onSelect={() => onToggle(moreRef.current)}
               >
                 <RowIcon d='M12 2v10M18.4 6.6a9 9 0 1 1-12.77.04' />
                 {active ? '停用' : '启用'}
@@ -750,6 +843,8 @@ function KeyRow({
 }
 
 function scopeText(item: ApiKeyItem): string {
+  if (item.key_mode === 'image_only')
+    return `生图专属 · ${item.image_billing?.mode === 'actual' ? '实际价' : item.image_billing?.mode === 'per_request' ? '按次' : '按张'} · ${item.pool_binding_mode === 'all_resources' ? '全部可用资源' : `${item.allowed_pool_ids?.length ?? 0} 池`}`
   const defaultPool = item.default_pool_id || item.vm_pool_id
   const allowedCount = (item.allowed_pool_ids || []).length
   if (item.pool_binding_mode === 'strict_pool' || defaultPool) {

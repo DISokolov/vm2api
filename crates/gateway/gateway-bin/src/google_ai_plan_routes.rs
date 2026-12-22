@@ -609,7 +609,7 @@ pub async fn handle_native_interactions(
         match tokio::time::timeout_at(req_deadline, axum::body::to_bytes(body, body_limit)).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
-                return crate::proxy::body_read_error_response(WireProtocol::Gemini, e);
+                return crate::proxy::body_read_error_response(WireProtocol::Gemini, e, body_limit);
             }
             Err(_) => {
                 return localized_error_response(
@@ -832,6 +832,7 @@ pub async fn handle_native_interactions(
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
                 default_pool_id: default_pool_id.clone(),
@@ -842,6 +843,7 @@ pub async fn handle_native_interactions(
                 allowed_node_keys: allowed_node_keys.clone(),
             },
             model: CompactString::from(spec.id),
+            input_audio: false,
             model_family: ModelFamily::Gemini,
             protocol: CompactString::const_new("gemini"),
             machine_id: if attempt_no > 1 {
@@ -850,6 +852,7 @@ pub async fn handle_native_interactions(
                 device_id.clone()
             },
             session_id: CompactString::from(uuid::Uuid::new_v4().to_string()),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("generated_random")),
             parent_session_id: None,
@@ -872,6 +875,8 @@ pub async fn handle_native_interactions(
             bypass_model_group_quota: false,
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
+            has_trailing_tool_results: false,
+            codex_response_node: None,
             max_wait_ms,
         };
 
@@ -1736,6 +1741,11 @@ async fn require_panel_admin(
         ));
     };
     match dp.auth_store.authenticate_api_key(&token).await {
+        Ok(Some(rec))
+            if !crate::proxy::authorize_key_operation(&rec, crate::proxy::KeyOperation::Other) =>
+        {
+            Err(crate::proxy::image_forbidden())
+        }
         Ok(Some(rec)) if rec.is_master_session() => Ok(()),
         Ok(Some(_)) => Err(panel_error(
             StatusCode::FORBIDDEN,

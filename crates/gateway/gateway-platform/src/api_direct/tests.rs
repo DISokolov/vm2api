@@ -1962,6 +1962,26 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
 }
 
 #[test]
+fn direct_chat_decode_render_distinguishes_idless_parallel_calls() {
+    use gateway_proto::wire::{
+        ClientResponseRenderer, openai_responses::OpenAiResponsesResponseRenderer,
+    };
+
+    let response = OpenAiChatUpstreamEventDecoder::new().decode_json(&json!({
+        "id": "chatcmpl_real", "choices": [{"finish_reason":"tool_calls","message":{"tool_calls":[
+            {"function":{"name":"read"}}, {"function":{"name":"read"}},
+            {"id":"call_original","function":{"name":"read"}}
+        ]}}]
+    })).unwrap();
+    let rendered = OpenAiResponsesResponseRenderer.render(&response).unwrap();
+    let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+    let calls = &body["output"];
+    assert_eq!(body["id"], "resp_chatcmpl_real");
+    assert_ne!(calls[0]["call_id"], calls[1]["call_id"]);
+    assert_eq!(calls[2]["call_id"], "call_original");
+}
+
+#[test]
 fn any_upstream_decoder_decode_json_preserves_nonstreaming_parity() {
     // Chat: thinking / text / tool calls use distinct indices; Gemini OpenAI-compat
     // `extra_content.google.thought_signature` survives (mock signatures dropped).
@@ -2446,6 +2466,22 @@ fn anthropic_api_direct_normalizes_dotted_claude_alias_and_strips_incompatible_c
         out.payload.context_management,
         Some(json!({ "edits": [{ "type": "compact_20260112" }] }))
     );
+
+    for model in ["claude-sonnet-5.6", "claude-opus-5-6"] {
+        let raw = serde_json::to_vec(&json!({
+            "model": model,
+            "thinking": { "type": "between_tools" },
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .unwrap();
+        let parsed = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let out = AnthropicApiDirectBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx)
+            .unwrap();
+        assert_eq!(out.payload.thinking, Some(json!({"type": "adaptive"})));
+    }
 
     // 2. Disabled thinking with only `clear_thinking_20251015` drops `context_management` entirely.
     let raw_dis = serde_json::to_vec(&json!({

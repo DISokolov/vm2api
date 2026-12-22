@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod agent_sessions;
 mod agent_sessions_billing;
 mod auth_quota;
+mod image_key;
 mod internal_meta;
 mod node_proxy;
 mod unified_http;
@@ -42,6 +43,9 @@ pub(crate) use auth_quota::{
     extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
     flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded,
 };
+pub(crate) use image_key::{
+    KeyOperation, authorize_key_operation, contains_forbidden, image_forbidden,
+};
 pub(crate) use internal_meta::is_internal_token_authorized;
 use internal_meta::{
     handle_healthz, handle_internal_gateway_restoring, handle_internal_gateway_routes,
@@ -52,8 +56,8 @@ pub(crate) use node_proxy::{is_agent_sessions_request, proxy_http_streaming};
 use node_proxy::{is_websocket_upgrade, proxy_websocket_upgrade};
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
-    body_read_error_response, handle_unified_http, localized_error_response, mark_node_proxied,
-    rendered_to_axum_response, stamp_dataplane_response,
+    IngressIdentity, body_read_error_response, handle_unified_http, localized_error_response,
+    mark_node_proxied, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
@@ -246,7 +250,57 @@ pub fn build_gateway_router(state: GatewayHttpState) -> Router {
         .with_state(state)
 }
 
-async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Request) -> Response {
+#[derive(Clone, Copy)]
+struct IngressStart(std::time::Instant, tokio::time::Instant);
+
+#[derive(Clone, Copy, Default)]
+struct CredentialTiming {
+    checked_us: u64,
+    lookup_us: u64,
+}
+
+async fn handle_gateway_request(
+    State(state): State<GatewayHttpState>,
+    mut req: Request,
+) -> Response {
+    // Classify the original request before any rewrites, upgrades or forwarding decisions.
+    if let Some(info) = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<crate::image_transport::GatewayConnection>>()
+    {
+        let peer = info.0.peer;
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+    }
+    req.extensions_mut().insert(IngressStart(
+        std::time::Instant::now(),
+        tokio::time::Instant::now(),
+    ));
+    let operation = KeyOperation::classify(&req);
+    let clock = tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
+    let mut timing = CredentialTiming::default();
+    let image_key = match image_key::check_credentials(
+        &state,
+        req.headers(),
+        req.uri(),
+        operation,
+        clock.map(|_| &mut timing),
+    )
+    .await
+    {
+        Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => Some(key),
+        Ok(Some(key)) => {
+            req.extensions_mut().insert(key);
+            None
+        }
+        Ok(None) => None,
+        Err(resp) => return resp,
+    };
+    if let Some(start) = clock {
+        timing.checked_us = start.elapsed().as_micros() as u64;
+        req.extensions_mut().insert(timing);
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
 
@@ -379,6 +433,9 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return restore_in_progress_429_response();
     }
 
+    if let Some(key) = image_key {
+        return image_key::dispatch(&state, req, key, operation).await;
+    }
     // 3c. Native Leader `GET /health`, `GET /` (when `other` is rust-owned), & `GET /v1/meta`
     //     (`src/server.mjs:2870-2911`)
     if method == Method::GET && path == "/health" {
@@ -626,13 +683,18 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         .await;
     }
 
-    // 5d3. Codex Kernel ABI 2 native `/v1/files` & `/v1/realtime/calls*` (Rust-only).
+    // 5d3. Codex Kernel ABI 2 native `/v1/files`, `/v1/realtime/calls*` and
+    //      `/v1/openai/backend-api/{files,ps/mcp}` video routes (Rust-only).
     if method == Method::POST {
         if crate::cp_routes::inference_extra::is_codex_files_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_files_upload(
                 &state, req, inflight,
             )
             .await;
+        }
+        if let Some(route) = crate::cp_routes::codex_video::parse_codex_video_path(&path) {
+            return crate::cp_routes::codex_video::handle_codex_video(&state, route, req, inflight)
+                .await;
         }
         if crate::cp_routes::inference_extra::is_codex_realtime_create_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_realtime_create(

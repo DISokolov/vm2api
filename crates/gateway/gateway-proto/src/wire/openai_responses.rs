@@ -26,12 +26,13 @@ use crate::wire::anthropic::{
     BoundedPreviewBuffers, av_media_from_reference, classify_file_attachment,
     detect_non_cc_client_origin, extract_header_session_key, guess_image_media_type,
     is_agy_cli_identity_text, push_anthropic_text_segments, push_classified_directive,
-    split_data_url, synth_prefixed_id,
+    split_data_url,
 };
 use crate::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
-    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
+    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
+    ResponseIds, WireError,
 };
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
@@ -342,15 +343,21 @@ fn resolve_responses_wire_tool_name(
     (qualified_name.to_owned(), None)
 }
 
-fn ensure_resp_prefix(raw_id: &str, model: &str, salt: u64) -> String {
+/// Use the same ID for client-visible Responses frames and previous_response_id lookup.
+pub fn responses_wire_id(raw_id: &str) -> String {
     let trimmed = raw_id.trim();
-    if trimmed.is_empty() {
-        synth_prefixed_id("resp_", model, salt)
-    } else if trimmed.starts_with("resp_") {
+    if trimmed.is_empty() || trimmed.starts_with("resp_") {
         trimmed.to_owned()
     } else {
         format!("resp_{trimmed}")
     }
+}
+
+fn ensure_resp_prefix(raw_id: &str, ids: &ResponseIds) -> String {
+    if raw_id.trim().is_empty() {
+        return ids.synth("resp_", 0);
+    }
+    responses_wire_id(raw_id)
 }
 
 /// Renders `POST /v1/responses/input_tokens` response (`{"object":"response.input_tokens","input_tokens":N}`).
@@ -369,7 +376,7 @@ pub fn render_responses_input_tokens(input_tokens: u64) -> RenderedClientRespons
 /// `response.completed`) for a Codex WebSocket `"generate": false` connection warmup turn.
 pub fn render_ws_warmup_events(model: &str, response_id: Option<&str>) -> Vec<String> {
     let created_at = unix_timestamp_secs();
-    let id = ensure_resp_prefix(response_id.unwrap_or(""), model, created_at);
+    let id = ensure_resp_prefix(response_id.unwrap_or(""), &ResponseIds::default());
     let in_prog = json!({
         "id": id,
         "object": "response",
@@ -504,16 +511,227 @@ fn unwrap_responses_envelope(root: Value) -> Result<UnwrappedResponsesEnvelope, 
     })
 }
 
+// Codex embeds the current role catalog in this one string. Keep every other
+// field (including strict, required, enums and other descriptions) significant.
+fn spawn_agent_contract(tool: &Value) -> Option<Value> {
+    let mut contract = tool.clone();
+    let description = contract.pointer_mut("/parameters/properties/agent_type/description")?;
+    if !description.is_string() {
+        return None;
+    }
+    *description = Value::Null;
+    Some(contract)
+}
+
+// Count all spellings the parser maps to the same name, including flat
+// declarations. Only the canonical namespace children can be refreshed.
+fn spawn_agent_count(tool: &Value) -> usize {
+    let matches = |namespace: Option<&str>, function: &Value| {
+        function["name"].as_str().is_some_and(|name| {
+            name.trim().ends_with("spawn_agent")
+                && qualify_namespaced_tool(namespace, name) == "collaboration__spawn_agent"
+        })
+    };
+    if tool["type"].as_str().map(str::trim) == Some("namespace") {
+        return tool["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|child| matches(tool["name"].as_str(), child))
+            .count();
+    }
+    let function = tool
+        .get("function")
+        .filter(|f| f.is_object())
+        .unwrap_or(tool);
+    usize::from(matches(tool["namespace"].as_str(), function))
+}
+
+fn additional_tools(item: &Value) -> &[Value] {
+    item["tools"]
+        .as_array()
+        .map(Vec::as_slice)
+        .or_else(|| item.get("tool").map(std::slice::from_ref))
+        .unwrap_or_default()
+}
+
+/// Codex replays old MCP catalogs and collaboration role descriptions on resume.
+/// Only roll forward function schemas across *distinct* additional_tools items.
+/// Do this before IR parsing and on the separate native Responses passthrough copy.
+/// Never touch top-level tools, function calls, results, or sealed compactions.
+pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return;
+    };
+    if items
+        .iter()
+        .filter(|v| v["type"] == "additional_tools")
+        .take(2)
+        .count()
+        < 2
+    {
+        return;
+    }
+
+    // A flat tool and a namespace child are separate identities. Never relax
+    // conflicts within a single batch or between different kinds of tools.
+    type Position = (usize, usize, Option<usize>);
+    let mut stale = HashSet::<Position>::new();
+    {
+        let mut catalogs: HashMap<(&str, &str), Vec<(Position, &Value)>> = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            if item["type"] != "additional_tools" {
+                continue;
+            }
+            for (j, t) in additional_tools(item).iter().enumerate() {
+                let Some(name) = t["name"].as_str().map(str::trim) else {
+                    continue;
+                };
+                let mcp = name.starts_with("mcp__") && name.len() > 5;
+                if !mcp && name != "collaboration" {
+                    continue;
+                }
+                if t["type"] == "namespace" {
+                    if let Some(children) = t["tools"].as_array() {
+                        for (k, child) in children.iter().enumerate() {
+                            let Some(n) = child["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            if (mcp || n == "spawn_agent")
+                                && child["type"] == "function"
+                                && child["parameters"].is_object()
+                            {
+                                catalogs
+                                    .entry((name, n))
+                                    .or_default()
+                                    .push(((i, j, Some(k)), child));
+                            }
+                        }
+                    }
+                } else if mcp
+                    && t["type"] == "function"
+                    && t["parameters"].is_object()
+                    && t.get("namespace").is_none()
+                    && t.get("function").is_none()
+                    && name[5..].contains("__")
+                {
+                    catalogs
+                        .entry(("", name))
+                        .or_default()
+                        .push(((i, j, None), t));
+                }
+            }
+        }
+        for ((namespace, _), entries) in catalogs {
+            let Some(((_, latest), prior)) = entries.split_last() else {
+                continue;
+            };
+            if prior
+                .iter()
+                .all(|(_, tool)| tool["parameters"] == latest["parameters"])
+            {
+                continue;
+            }
+            if entries
+                .windows(2)
+                .any(|pair| (pair[0].0).0 == (pair[1].0).0)
+            {
+                continue;
+            }
+            if namespace == "collaboration" {
+                let declarations = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        items
+                            .iter()
+                            .filter(|v| v["type"] == "additional_tools")
+                            .flat_map(additional_tools),
+                    )
+                    .map(spawn_agent_count)
+                    .sum::<usize>();
+                if declarations != entries.len() {
+                    continue;
+                }
+                let Some(contract) = spawn_agent_contract(latest) else {
+                    continue;
+                };
+                if !prior
+                    .iter()
+                    .all(|(_, tool)| spawn_agent_contract(tool).as_ref() == Some(&contract))
+                {
+                    continue;
+                }
+            }
+            stale.extend(prior.iter().map(|(pos, _)| *pos));
+        }
+    }
+    if stale.is_empty() {
+        return;
+    }
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+
+    fn keep(tool: &mut Value, i: usize, j: usize, stale: &HashSet<Position>) -> bool {
+        if stale.contains(&(i, j, None)) {
+            return false;
+        }
+        if tool["type"] == "namespace" {
+            if let Some(children) = tool.get_mut("tools").and_then(Value::as_array_mut) {
+                let was_empty = children.is_empty();
+                let mut k = 0;
+                children.retain(|_| {
+                    let retain = !stale.contains(&(i, j, Some(k)));
+                    k += 1;
+                    retain
+                });
+                return was_empty || !children.is_empty();
+            }
+        }
+        true
+    }
+
+    let mut n = 0;
+    items.retain_mut(|item| {
+        let i = n;
+        n += 1;
+        if item["type"] != "additional_tools" {
+            return true;
+        }
+        if let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) {
+            let was_empty = tools.is_empty();
+            let mut j = 0;
+            tools.retain_mut(|tool| {
+                let result = keep(tool, i, j, &stale);
+                j += 1;
+                result
+            });
+            was_empty || !tools.is_empty()
+        } else {
+            item.get_mut("tool")
+                .is_none_or(|tool| keep(tool, i, 0, &stale))
+        }
+    });
+}
+
 fn parse_responses_full(
     raw: &[u8],
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let root: Value = serde_json::from_slice(raw)?;
     let UnwrappedResponsesEnvelope {
-        payload: raw_obj,
+        payload: mut raw_obj,
         is_ws: is_ws_envelope,
         generate: generate_flag,
     } = unwrap_responses_envelope(root)?;
+    reconcile_mcp_snapshots(&mut raw_obj);
     let merged_obj = super::merge_extra_body(&raw_obj)?;
     let obj: &Map<String, Value> = merged_obj.as_ref();
 
@@ -2135,6 +2353,20 @@ pub fn is_responses_video_item(item: &Value) -> bool {
     )
 }
 
+/// Native Responses tool search calls and results, shared by the decoder and encoder.
+pub fn is_responses_tool_search_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("tool_search_call" | "tool_search_output")
+    )
+}
+
+/// Native Responses callback items that reserve an output index on `.added` and emit their
+/// final payload as `SealedBlob::Opaque(OpenAiResponses)` on `.done`.
+pub fn is_responses_callback_item(item: &Value) -> bool {
+    is_responses_video_item(item) || is_responses_tool_search_item(item)
+}
+
 #[derive(Debug)]
 enum ActiveResponsesItem {
     Reasoning {
@@ -2382,6 +2614,7 @@ struct ActiveToolCallItem {
 
 #[derive(Debug, Default)]
 pub struct OpenAiResponsesStreamEncoder {
+    ids: ResponseIds,
     response_tier: Option<CompactString>,
     /// When `true`, writes newline-delimited bare JSON event objects (1 line = 1 WebSocket message)
     /// without `event:` / `data:` SSE wrappers.
@@ -2399,7 +2632,7 @@ pub struct OpenAiResponsesStreamEncoder {
     saw_error: bool,
     active_item: Option<ActiveResponsesItem>,
     tool_items: HashMap<u32, ActiveToolCallItem>,
-    video_output_indices: HashMap<u32, usize>,
+    callback_output_indices: HashMap<u32, usize>,
     ignored_indices: HashSet<u32>,
     next_output_index: usize,
     completed_output: Vec<(usize, Value)>,
@@ -2475,11 +2708,8 @@ impl OpenAiResponsesStreamEncoder {
     }
 
     fn effective_response_id(&mut self) -> String {
-        let ts = self.created_ts();
-        if self.response_id.is_empty() {
-            self.response_id = ensure_resp_prefix("", &self.model, ts);
-        } else if !self.response_id.starts_with("resp_") {
-            self.response_id = format!("resp_{}", self.response_id);
+        if !self.response_id.starts_with("resp_") {
+            self.response_id = ensure_resp_prefix(&self.response_id, &self.ids);
         }
         self.response_id.clone()
     }
@@ -2671,7 +2901,7 @@ impl OpenAiResponsesStreamEncoder {
         }
     }
 
-    fn add_video_item(&mut self, out: &mut BytesMut, item: Value) -> usize {
+    fn add_callback_item(&mut self, out: &mut BytesMut, item: Value) -> usize {
         self.ensure_preamble(out);
         self.close_active_item(out);
         let output_index = self.next_output_index;
@@ -2823,7 +3053,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
             FlatStreamEvent::MessageStart {
                 message_id, model, ..
             } => {
-                if !message_id.is_empty() {
+                if !self.emitted_preamble && !message_id.trim().is_empty() {
                     self.response_id = message_id;
                 }
                 if !model.is_empty() {
@@ -2867,7 +3097,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
 
                         let output_index = self.next_output_index;
                         self.next_output_index += 1;
-                        let item_id = synth_prefixed_id("ig_", &self.model, output_index as u64);
+                        let item_id = self.ids.synth("ig_", output_index);
 
                         let mut added = Map::new();
                         added.insert(
@@ -2931,7 +3161,10 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.close_active_item(out);
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
-                let resolved_id = synth_prefixed_id("rs_", &self.model, output_index as u64);
+                let resolved_id = self
+                    .pending_reasoning_item_ids
+                    .remove(&index)
+                    .unwrap_or_else(|| self.ids.synth("rs_", output_index));
                 let mut added = Map::new();
                 added.insert(
                     "output_index".to_owned(),
@@ -2979,7 +3212,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.close_active_item(out);
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
-                let resolved_id = synth_prefixed_id("rs_", &self.model, output_index as u64);
+                let resolved_id = self.ids.synth("rs_", output_index);
                 let mut added = Map::new();
                 added.insert(
                     "output_index".to_owned(),
@@ -3026,9 +3259,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     let item_id = self
                         .pending_reasoning_item_ids
                         .remove(&index)
-                        .unwrap_or_else(|| {
-                            synth_prefixed_id("rs_", &self.model, output_index as u64)
-                        });
+                        .unwrap_or_else(|| self.ids.synth("rs_", output_index));
 
                     let mut added = Map::new();
                     added.insert(
@@ -3142,10 +3373,8 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         self.next_output_index += 1;
                         let resolved_id = item_id
                             .filter(|s| !s.trim().is_empty())
-                            .or_else(|| self.pending_reasoning_item_ids.remove(&index))
-                            .unwrap_or_else(|| {
-                                synth_prefixed_id("rs_", &self.model, output_index as u64)
-                            });
+                            .or(self.pending_reasoning_item_ids.remove(&index))
+                            .unwrap_or_else(|| self.ids.synth("rs_", output_index));
                         let mut added = Map::new();
                         added.insert(
                             "output_index".to_owned(),
@@ -3173,22 +3402,20 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         });
                         self.close_active_item(out);
                     }
-                    SealedBlob::ResponsesVideoItemAdded { item }
-                        if is_responses_video_item(&item) =>
+                    SealedBlob::ResponsesCallbackItemAdded { item }
+                        if is_responses_callback_item(&item) =>
                     {
-                        let output_index = self.add_video_item(out, item);
-                        self.video_output_indices.insert(index, output_index);
+                        let output_index = self.add_callback_item(out, item);
+                        self.callback_output_indices.insert(index, output_index);
                     }
                     SealedBlob::Opaque {
                         proto: VendorProto::OpenAiResponses,
                         payload,
                     } => {
-                        let output_index = if is_responses_video_item(&payload) {
-                            // Preserve .added order even if calls finish out of order. JSON
-                            // and terminal-only items have no preceding .added frame.
-                            self.video_output_indices
+                        let output_index = if is_responses_callback_item(&payload) {
+                            self.callback_output_indices
                                 .remove(&index)
-                                .unwrap_or_else(|| self.add_video_item(out, payload.clone()))
+                                .unwrap_or_else(|| self.add_callback_item(out, payload.clone()))
                         } else {
                             self.ensure_preamble(out);
                             self.close_active_item(out);
@@ -3240,7 +3467,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.close_active_item(out);
                     let output_index = self.next_output_index;
                     self.next_output_index += 1;
-                    let item_id = synth_prefixed_id("msg_", &self.model, output_index as u64);
+                    let item_id = self.ids.synth("msg_", output_index);
 
                     let mut added_item = Map::new();
                     added_item.insert("type".to_owned(), Value::String("message".to_owned()));
@@ -3353,15 +3580,13 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
                 let resolved_call_id = if call_id.trim().is_empty() {
-                    synth_prefixed_id("call_", &wire_name, output_index as u64)
+                    self.ids.synth("call_", output_index)
                 } else {
                     call_id
                 };
-                let item_id = if effective_custom {
-                    synth_prefixed_id("ctc_", &resolved_call_id, output_index as u64)
-                } else {
-                    synth_prefixed_id("fc_", &resolved_call_id, output_index as u64)
-                };
+                let item_id = self
+                    .ids
+                    .synth(if effective_custom { "ctc_" } else { "fc_" }, output_index);
 
                 let mut added = Map::new();
                 added.insert(
@@ -3724,7 +3949,8 @@ impl OpenAiResponsesResponseRenderer {
         namespaced_tools: &BTreeMap<String, (CompactString, String)>,
     ) -> Result<RenderedClientResponse, WireError> {
         let created_at = unix_timestamp_secs();
-        let id = ensure_resp_prefix(&response.message_id, &response.model, created_at);
+        let ids = ResponseIds::default();
+        let id = ensure_resp_prefix(&response.message_id, &ids);
 
         let mut output_items: Vec<Value> = Vec::with_capacity(response.blocks.len());
         let mut pending_text = String::new();
@@ -3736,12 +3962,11 @@ impl OpenAiResponsesResponseRenderer {
                           pending_text: &mut String,
                           pending_phase: &mut Option<CompactString>,
                           pending_annotations: &mut Vec<Value>,
-                          output_items: &mut Vec<Value>,
-                          model: &str| {
+                          output_items: &mut Vec<Value>| {
             if !*text_open {
                 return;
             }
-            let msg_id = synth_prefixed_id("msg_", model, output_items.len() as u64);
+            let msg_id = ids.synth("msg_", output_items.len());
             let txt = std::mem::take(pending_text);
             *text_open = false;
             let mut msg = json!({
@@ -3781,7 +4006,6 @@ impl OpenAiResponsesResponseRenderer {
                             &mut pending_phase,
                             &mut pending_annotations,
                             &mut output_items,
-                            &response.model,
                         );
                         output_items.push(payload.clone());
                         continue;
@@ -3818,10 +4042,11 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_phase,
                         &mut pending_annotations,
                         &mut output_items,
-                        &response.model,
                     );
                     let rs_id = item_id
-                        .unwrap_or_else(|| synth_prefixed_id("rs_", &response.model, idx as u64));
+                        .filter(|id| !id.trim().is_empty())
+                        .or_else(|| response.reasoning_item_ids.get(&idx).cloned())
+                        .unwrap_or_else(|| ids.synth("rs_", output_items.len()));
                     let summary_arr: Vec<Value> = if !thought_txt.is_empty() {
                         vec![json!({ "type": "summary_text", "text": thought_txt })]
                     } else {
@@ -3861,7 +4086,6 @@ impl OpenAiResponsesResponseRenderer {
                                 &mut pending_phase,
                                 &mut pending_annotations,
                                 &mut output_items,
-                                &response.model,
                             );
                         }
                         if !text_open {
@@ -3905,7 +4129,6 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_phase,
                         &mut pending_annotations,
                         &mut output_items,
-                        &response.model,
                     );
                     let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(
                         name,
@@ -3916,14 +4139,14 @@ impl OpenAiResponsesResponseRenderer {
                         namespaced_tools,
                     );
                     let cid = if call_id.trim().is_empty() {
-                        synth_prefixed_id("call_", &wire_name, idx as u64)
+                        ids.synth("call_", output_items.len())
                     } else {
                         call_id.clone()
                     };
                     let is_custom = response.custom_tool_blocks.contains(&idx)
                         || custom_tool_names.contains(name.as_str());
                     if is_custom {
-                        let ctc_id = synth_prefixed_id("ctc_", &cid, idx as u64);
+                        let ctc_id = ids.synth("ctc_", output_items.len());
                         let raw_input = extract_custom_tool_raw_input(args_json);
                         let mut ctc_obj = Map::new();
                         ctc_obj.insert(
@@ -3940,7 +4163,7 @@ impl OpenAiResponsesResponseRenderer {
                         ctc_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
                         output_items.push(Value::Object(ctc_obj));
                     } else {
-                        let fc_id = synth_prefixed_id("fc_", &cid, idx as u64);
+                        let fc_id = ids.synth("fc_", output_items.len());
                         let args = if args_json.trim().is_empty() {
                             "{}"
                         } else {
@@ -3969,13 +4192,8 @@ impl OpenAiResponsesResponseRenderer {
                                 &mut pending_phase,
                                 &mut pending_annotations,
                                 &mut output_items,
-                                &response.model,
                             );
-                            let ig_id = synth_prefixed_id(
-                                "ig_",
-                                &response.model,
-                                output_items.len() as u64,
-                            );
+                            let ig_id = ids.synth("ig_", output_items.len());
                             output_items.push(json!({
                                 "id": ig_id,
                                 "type": "image_generation_call",
@@ -3994,7 +4212,6 @@ impl OpenAiResponsesResponseRenderer {
             &mut pending_phase,
             &mut pending_annotations,
             &mut output_items,
-            &response.model,
         );
         if let Some(fallback_sig) = fallback_gemini_sig {
             let has_enc = output_items.iter().any(|item| {
@@ -4014,8 +4231,7 @@ impl OpenAiResponsesResponseRenderer {
                         obj.insert("encrypted_content".to_owned(), Value::String(fallback_sig));
                     }
                 } else {
-                    let rs_id =
-                        synth_prefixed_id("rs_", &response.model, output_items.len() as u64);
+                    let rs_id = ids.synth("rs_", 0);
                     output_items.insert(
                         0,
                         json!({
@@ -4343,8 +4559,9 @@ pub fn render_responses_compaction(
         return Ok(write_error_as(WireProtocol::OpenAiResponses, &err));
     }
     let created_at = unix_timestamp_secs();
-    let id = ensure_resp_prefix(&response.message_id, &response.model, created_at);
-    let cmp_id = synth_prefixed_id("cmp_", &id, created_at);
+    let ids = ResponseIds::default();
+    let id = ensure_resp_prefix(&response.message_id, &ids);
+    let cmp_id = ids.synth("cmp_", 0);
     let body_val = json!({
         "id": id,
         "object": "response.compaction",

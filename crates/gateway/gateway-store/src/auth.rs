@@ -29,10 +29,13 @@ use std::time::{Duration, Instant};
 
 mod billing;
 mod concurrency_rpm;
+mod images;
+pub use images::*;
 mod lua;
 mod panel_session;
 mod pg;
 mod quota;
+mod request_quota;
 mod self_usage;
 
 use billing::StagedOverlayOp;
@@ -61,7 +64,7 @@ use self_usage::{
 };
 
 const APIKEY_DOMAIN_PREFIX: &str = "apikey:";
-const APIKEY_AUTH_PREFIX: &str = "apikey:auth:";
+pub const APIKEY_AUTH_PREFIX: &str = "apikey:auth:v2:";
 const BILLING_DIRTY_SET_KEY: &str = "billing:keyusage:dirty";
 const BILLING_DELTA_HASH_PREFIX: &str = "billing:keyusage:delta:";
 const BILLING_INFLIGHT_PREFIX: &str = "billing:keyusage:inflight:";
@@ -71,7 +74,7 @@ const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
 const DEFAULT_API_KEY_NEG_TTL_MS: u64 = 30_000;
 const DEFAULT_SLOT_TTL_SEC: u64 = 300;
 const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionedCacheEnvelope<T> {
@@ -124,6 +127,7 @@ impl Default for AuthStoreConfig {
 /// write-behind (routed to `redis-state` when configured), and synchronous cap-hit
 /// immediate flush + invalidation.
 pub struct GatewayAuthStore {
+    request_hold: Option<request_quota::RequestHold>,
     instance_id: String,
     next_op_seq: Arc<AtomicU64>,
     db: StoreDatabase,
@@ -180,6 +184,7 @@ impl GatewayAuthStore {
             .panel_admin
             .unwrap_or_else(resolve_panel_admin_from_env);
         let store = Arc::new(Self {
+            request_hold: None,
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             next_op_seq: Arc::new(AtomicU64::new(1)),
             db,
@@ -281,6 +286,8 @@ impl GatewayAuthStore {
 
     fn clone_handle(&self) -> Self {
         Self {
+            // A background flusher handles many unrelated ops. It never owns a request.
+            request_hold: None,
             instance_id: self.instance_id.clone(),
             next_op_seq: Arc::clone(&self.next_op_seq),
             db: self.db.clone(),
@@ -483,6 +490,63 @@ impl GatewayAuthStore {
 
 #[async_trait]
 impl AuthStore for GatewayAuthStore {
+    async fn claude_session_known(&self, digest: &str, days: i32) -> Result<bool, StoreError> {
+        let db = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        db.query_opt(
+            "SELECT 1 FROM claude_session_trust WHERE session_digest = $1 AND
+             ($2::int = 0 OR last_success_at > statement_timestamp() - make_interval(days => $2))",
+            &[&digest, &days],
+        )
+        .await
+        .map(|row| row.is_some())
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    async fn confirm_claude_session(&self, digest: &str, days: i32) -> Result<(), StoreError> {
+        let db = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        // Expiry is enforced on reads. Bound physical cleanup and never delete a
+        // concurrently refreshed row or the row being confirmed by this request.
+        db.execute(
+            "WITH expired AS (
+                DELETE FROM claude_session_trust WHERE session_digest IN (
+                    SELECT session_digest FROM claude_session_trust
+                    WHERE $2::int > 0 AND session_digest <> $1
+                      AND last_success_at <= statement_timestamp() - make_interval(days => $2)
+                    ORDER BY last_success_at LIMIT 16 FOR UPDATE SKIP LOCKED
+                )
+            )
+            INSERT INTO claude_session_trust (session_digest) VALUES ($1)
+            ON CONFLICT (session_digest) DO UPDATE SET last_success_at =
+                GREATEST(claude_session_trust.last_success_at, EXCLUDED.last_success_at)",
+            &[&digest, &days],
+        )
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn reserve_request_quota(
+        &self,
+        key_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota_impl(key_id, request_id).await
+    }
+
+    fn image_billing_pool(&self) -> Option<&crate::PgPool> {
+        Some(self.db.pool())
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,
@@ -577,8 +641,8 @@ impl AuthStore for GatewayAuthStore {
             // 4. Authoritative DB lookup (PG18 pool)
             let mut l2_ver_before = None;
             let baseline = match baseline_opt {
-                Some(rec) => rec,
-                None => {
+                Some(rec) if rec.key_mode == crate::models::KeyMode::Standard => rec,
+                _ => {
                     from_db = true;
                     l2_ver_before = self
                         .cache
@@ -605,7 +669,7 @@ impl AuthStore for GatewayAuthStore {
                     .await;
             }
             if consistent {
-                if from_db {
+                if from_db && baseline.key_mode == crate::models::KeyMode::Standard {
                     let wrapped = VersionedCacheEnvelope {
                         v: CACHE_SCHEMA_VERSION,
                         data: baseline,
@@ -773,6 +837,19 @@ impl AuthStore for GatewayAuthStore {
         }
     }
 
+    async fn image_model_policies(
+        &self,
+    ) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let row = client.query_one("SELECT (SELECT value::jsonb FROM settings WHERE key='gpt_model_policy'), (SELECT value::jsonb FROM settings WHERE key='gemini_model_policy')", &[])
+            .await.map_err(|_| StoreError::Database("Cannot read image model policies".into()))?;
+        Ok((row.get(0), row.get(1)))
+    }
+
     async fn read_setting_json(&self, key: &str) -> Result<Option<serde_json::Value>, StoreError> {
         let key_s = key.trim();
         if key_s.is_empty() {
@@ -875,15 +952,26 @@ fn decode_cached_api_key(raw_json: &str) -> Option<ApiKeyAuthRecord> {
 }
 
 fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthRecord> {
-    if let Some(obj) = val.as_object() {
-        if let (Some(v), Some(data)) = (obj.get("v"), obj.get("data")) {
-            if v.as_u64() != Some(CACHE_SCHEMA_VERSION as u64) {
-                return None;
-            }
-            return serde_json::from_value::<ApiKeyAuthRecord>(data.clone()).ok();
-        }
+    if val.get("v")?.as_u64()? != u64::from(CACHE_SCHEMA_VERSION) {
+        return None;
     }
-    serde_json::from_value::<ApiKeyAuthRecord>(val.clone()).ok()
+    let record: ApiKeyAuthRecord = serde_json::from_value(val.get("data")?.clone()).ok()?;
+    record.valid_key_policy().then_some(record)
+}
+
+#[test]
+fn auth_cache_requires_v2_and_explicit_consistent_mode() {
+    use serde_json::json;
+    let mut data = json!(ApiKeyAuthRecord::default());
+    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":1,"data":data})).is_none());
+    assert!(decode_cached_api_key_value(&data).is_none());
+    data.as_object_mut().unwrap().remove("key_mode");
+    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+    for mode in ["unknown", "image_only"] {
+        data["key_mode"] = json!(mode);
+        assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -893,3 +981,55 @@ mod master_panel_auth_tests;
 #[cfg(test)]
 #[path = "auth/tests/atomic_window.rs"]
 mod atomic_window_tests;
+
+#[cfg(test)]
+#[path = "auth/tests/request_quota.rs"]
+mod request_quota_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn foreign_session_trust_survives_restart_refreshes_and_expires() {
+    use crate::{GatewayCacheConfig, db::test_pg::IsolatedPgSchema};
+    let Some(pg) = IsolatedPgSchema::open("sessiontrust", 4).await else {
+        return;
+    };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("CREATE TABLE scheduler_pools (id TEXT PRIMARY KEY)")
+        .await
+        .unwrap();
+    db.batch_execute(include_str!(
+        "../../../../migrations/060_claude_session_trust.sql"
+    ))
+    .await
+    .unwrap();
+    let open = || {
+        GatewayAuthStore::new(
+            pg.db(),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            AuthStoreConfig::default(),
+        )
+    };
+    assert!(!open().claude_session_known("a", 0).await.unwrap());
+    open().confirm_claude_session("a", 30).await.unwrap();
+    assert!(open().claude_session_known("a", 30).await.unwrap());
+    db.execute(
+        "UPDATE claude_session_trust SET last_success_at = now() - interval '31 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!open().claude_session_known("a", 30).await.unwrap());
+    assert!(open().claude_session_known("a", 0).await.unwrap());
+    open().confirm_claude_session("a", 30).await.unwrap();
+    assert!(open().claude_session_known("a", 30).await.unwrap());
+    db.execute(
+        "UPDATE claude_session_trust SET last_success_at = now() - interval '31 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    open().confirm_claude_session("b", 30).await.unwrap();
+    assert!(!open().claude_session_known("a", 0).await.unwrap());
+    drop(db);
+    pg.cleanup().await;
+}

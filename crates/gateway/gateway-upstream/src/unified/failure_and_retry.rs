@@ -16,6 +16,36 @@ use super::{
 
 pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 
+/// On authenticated `/internal/v1/messages`, CRAG attaches `x-kin-provider-result` to
+/// provider errors, even when the provider has no request ID. CRAG 6.0.26 has no
+/// positive local marker, so only accept its bare validation shape for private fields.
+pub(super) fn is_crag_local_validation(headers: &HeaderMap, body: &Value) -> bool {
+    if headers.contains_key("x-kin-provider-result")
+        || headers.get("x-kin-upstream-sent").is_some_and(|v| v == "1")
+        || headers.contains_key("request-id")
+        || headers.contains_key("x-request-id")
+        || body["type"] != "error"
+        || body["error"]["type"] != "invalid_request_error"
+        || body.as_object().is_none_or(|obj| obj.len() != 2)
+        || body["error"].as_object().is_none_or(|obj| obj.len() != 2)
+    {
+        return false;
+    }
+    if headers.contains_key(crate::agent_sessions::HEADER_CRAG_EXECUTION_PHASE) {
+        return crate::agent_sessions::has_explicit_pre_execution_marker(headers);
+    }
+    let Some((field, _)) = body["error"]["message"]
+        .as_str()
+        .and_then(|s| s.split_once(" must be "))
+    else {
+        return false;
+    };
+    matches!(
+        field.split('.').next(),
+        Some("cache_ttl" | "session_slots" | "crag_options" | "crag_prompt" | "gateway_policy")
+    )
+}
+
 /// Classify retryable Gemini turn-isolation 503 errors (`"Gemini turn unavailable"`) so they
 /// enter `resolve_unified_pre_commit_failure` and activate account failover instead of returning
 /// 503 immediately.
@@ -119,6 +149,38 @@ pub(super) fn is_codex_account_model_unsupported(
             canonical.status,
             canonical.message.as_str(),
         )
+}
+
+/// A recognized capability rejection still gates the slot if replay was explicitly vetoed.
+pub(super) fn codex_audio_failover(payload: &Value) -> Option<bool> {
+    let permits_retry = |body: &Value| {
+        body["failoverable"] != false
+            && body["error"]["failoverable"] != false
+            && body["error"]["details"]["retryable"] != false
+    };
+    let mut retry = permits_retry(payload);
+    // Kernel HTTP rejections embed the upstream JSON. First-event WS errors are direct.
+    let nested: Value;
+    let error = if payload["error"]["code"] == "upstream_status" {
+        let raw = payload["error"]["message"]
+            .as_str()?
+            .strip_prefix("upstream status 400: ")?;
+        nested = serde_json::from_str(raw).ok()?;
+        retry &= permits_retry(&nested);
+        &nested["error"]
+    } else {
+        &payload["error"]
+    };
+    let unsupported = error["type"] == "invalid_request_error"
+        && error["code"] == "invalid_value"
+        && error["param"] == "input"
+        && error["message"].as_str().is_some_and(|msg| {
+            let msg = msg.trim();
+            let msg = msg.strip_suffix(['.', '!', '?']).unwrap_or(msg);
+            msg.eq_ignore_ascii_case("audio input is not supported by this model")
+                || msg.eq_ignore_ascii_case("this model does not support audio input")
+        });
+    unsupported.then_some(retry)
 }
 
 #[derive(Clone, Debug)]
@@ -279,6 +341,8 @@ impl PendingAttemptFailure {
                 || class.upstream_reason.as_deref() == Some("UNSUPPORTED_REGION")
             {
                 Some(CompactString::const_new("location_unsupported"))
+            } else if class.reason == "gemini_client_unsupported" {
+                Some(CompactString::const_new("client_unsupported"))
             } else if class.error_class == ErrorClass::PermanentBan {
                 Some(CompactString::const_new("permanent_ban"))
             } else {
@@ -426,7 +490,13 @@ impl PendingAttemptFailure {
             error_signature: Some(
                 self.scheduler_signature
                     .as_deref()
-                    .unwrap_or(self.canonical.code.as_str())
+                    .unwrap_or_else(|| match self.canonical.code.as_str() {
+                        // Only the structured validator can issue this internal signature.
+                        scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE => {
+                            "invalid_request"
+                        }
+                        code => code,
+                    })
                     .to_owned(),
             ),
             error_message: Some(self.canonical.message.clone()),
@@ -1327,6 +1397,8 @@ fn enrich_gemini_diagnostic_error_response(
         "gemini_account_verification_required"
     } else if pending.auth_dead_reason.as_deref() == Some("location_unsupported") {
         "gemini_location_unsupported"
+    } else if pending.auth_dead_reason.as_deref() == Some("client_unsupported") {
+        "gemini_client_unsupported"
     } else if pending.auth_dead_reason.as_deref() == Some("permanent_ban") {
         "gemini_account_suspended"
     } else if !pending.canonical.code.is_empty() {
@@ -1614,6 +1686,8 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
         || pending.canonical.code.as_str() == "model_not_found"
+        || pending.scheduler_signature.as_deref()
+            == Some(scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
         || account_model_unsupported;
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {
@@ -1944,6 +2018,47 @@ pub(super) fn apply_terminal_upstream_error_relay(
     }
 
     rendered
+}
+
+const QUOTA_GUARD_REQUEST_TOO_LARGE_MESSAGE: &str = "临近额度闸线，本请求预估未命中缓存过大，未发往上游。请缩短上下文、等待窗口重置，或改用其他模型。Near the quota safety line, this large uncached request is not eligible on any account; shorten the context, wait for the window to reset, or switch to another model.";
+
+/// PANEL_API `guard_large_cold`: when every account that could take this request was excluded
+/// by the large-cold quota guard, the client gets a local non-retryable 429 instead of a
+/// retryable `pool_exhausted`. Any admitted candidate (even a busy one that spilled out of
+/// `order`) or any other blocking exclusion keeps the original error. Only members that could
+/// never serve the request (missing from the snapshot, disabled, outside the key scope or
+/// tenant) are ignored.
+pub(super) fn quota_guard_rejection(
+    sched_err: &scheduler_proto::ScheduleError,
+) -> Option<CanonicalStreamError> {
+    use scheduler_proto::ExcludeReason as R;
+    let scheduler_proto::ScheduleError::PoolExhausted { explain, .. } = sched_err else {
+        return None;
+    };
+    let is_guard = |e: &scheduler_proto::ExcludedEntry| {
+        e.reason == R::QuotaExhausted && e.detail == "quota_guard_request_too_large"
+    };
+    let whole_pool = !explain.admitted_before_rank
+        && explain.order.is_empty()
+        && explain.excluded.iter().any(is_guard)
+        && explain.excluded.iter().all(|e| {
+            is_guard(e)
+                || matches!(
+                    e.reason,
+                    R::NodeMissing
+                        | R::MemberDisabled
+                        | R::NodeDisabled
+                        | R::KeyScopeFiltered
+                        | R::TenantMismatch
+                )
+        });
+    whole_pool.then(|| CanonicalStreamError {
+        code: CompactString::const_new("quota_guard_request_too_large"),
+        message: QUOTA_GUARD_REQUEST_TOO_LARGE_MESSAGE.to_owned(),
+        status: 429,
+        retryable: false,
+        is_context_length_exceeded: false,
+    })
 }
 
 /// Format a compact structured log summary and serialized JSON `error_details` from [`scheduler_proto::ScheduleError`].

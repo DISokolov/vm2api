@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_review::jev::config::{
     JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, public_jev_config,
-    read_jev_config,
+    read_jev_config, split_key_line,
 };
 use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
@@ -1906,6 +1906,7 @@ async fn aggregated_logs_get(
             }
         }
     }
+    drop(heavy);
 
     let device_blocks = match d.store.refusal_device_blocks().list(None).await {
         Ok(v) => v,
@@ -2291,27 +2292,6 @@ fn jev_endpoint_base(raw: &str) -> String {
     raw.trim().trim_end_matches('/').chars().take(300).collect()
 }
 
-/// `splitKeyLine(line)` (`jev-intercept.mjs:2894`): `https://host/... <key>` binds that host,
-/// a lone URL is keyless, and a bare token uses the configured base URL.
-fn split_jev_key_line(line: &str) -> (String, String) {
-    let text = line.trim();
-    if let Some((first, rest)) = text.split_once(char::is_whitespace) {
-        let key = rest.trim();
-        if (first.starts_with("http://") || first.starts_with("https://"))
-            && !key.is_empty()
-            && !key.contains(char::is_whitespace)
-        {
-            return (first.to_owned(), key.to_owned());
-        }
-    }
-    if (text.starts_with("http://") || text.starts_with("https://"))
-        && !text.contains(char::is_whitespace)
-    {
-        return (text.to_owned(), String::new());
-    }
-    (String::new(), text.to_owned())
-}
-
 /// `maskKey(apiKey)` (`jev-intercept.mjs:2881`): expose at most the first/last 4 characters.
 fn mask_jev_key(api_key: &str) -> String {
     let chars: Vec<char> = api_key.chars().collect();
@@ -2326,12 +2306,24 @@ fn mask_jev_key(api_key: &str) -> String {
 
 /// `publicJevKeys(config)` (`jev-intercept.mjs:2934-2973`) paired with live `JudgeHealth` state.
 fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<ConfiguredJevKey> {
+    configured_jev_endpoints(cfg, health)
+        .into_iter()
+        .flat_map(|(_, keys)| keys)
+        .collect()
+}
+
+/// `publicJevEndpoints(config)` (`jev-intercept.mjs:2934`): `(shown base URL, its keys)` per
+/// decision URL, the configured base first.
+fn configured_jev_endpoints(
+    cfg: &JevConfig,
+    health: &[TargetSnapshot],
+) -> Vec<(String, Vec<ConfiguredJevKey>)> {
     let primary_base = String::from_utf16_lossy(&cfg.base_url);
-    let mut groups: Vec<Vec<ConfiguredJevKey>> = Vec::new();
+    let mut groups: Vec<(String, Vec<ConfiguredJevKey>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
 
     let touch = |base: &str,
-                 groups: &mut Vec<Vec<ConfiguredJevKey>>,
+                 groups: &mut Vec<(String, Vec<ConfiguredJevKey>)>,
                  index: &mut HashMap<String, usize>|
      -> Option<(usize, String)> {
         let shown = jev_endpoint_base(base);
@@ -2344,7 +2336,7 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
             existing
         } else {
             let next = groups.len();
-            groups.push(Vec::new());
+            groups.push((shown, Vec::new()));
             index.insert(decision.clone(), next);
             next
         };
@@ -2354,8 +2346,8 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
     let _ = touch(&primary_base, &mut groups, &mut index);
     let mut number = 0usize;
     for raw_line in &cfg.api_keys {
-        let line = String::from_utf16_lossy(raw_line);
-        let (bound_base, api_key) = split_jev_key_line(&line);
+        let (bound_base, api_key) = split_key_line(raw_line);
+        let bound_base = String::from_utf16_lossy(&bound_base);
         let source_base = if bound_base.is_empty() {
             primary_base.as_str()
         } else {
@@ -2367,6 +2359,7 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
         if api_key.is_empty() {
             continue;
         }
+        let api_key = String::from_utf16_lossy(&api_key);
         number += 1;
         let target = JudgeTarget {
             url: decision,
@@ -2388,7 +2381,7 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
         } else {
             None
         };
-        groups[group_idx].push(ConfiguredJevKey {
+        groups[group_idx].1.push(ConfiguredJevKey {
             number,
             masked_key: mask_jev_key(&api_key),
             key_fingerprint: fp,
@@ -2397,7 +2390,63 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
             seconds_left: None,
         });
     }
-    groups.into_iter().flatten().collect()
+    groups
+}
+
+/// `withJevEndpointStatus(publicJevConfig(config)).endpoints` (panel-routes.mjs:1827): the
+/// settings page's per-address saved keys with their live pause and latest usage status.
+fn jev_endpoints_value(
+    endpoints: &[(String, Vec<ConfiguredJevKey>)],
+    stats: &vm2_store::repos::jev_usage::JevKeyUsageStats,
+) -> Value {
+    Value::Array(
+        endpoints
+            .iter()
+            .map(|(base_url, keys)| {
+                let keys: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        let last = stats.latest.get(&k.key_fingerprint);
+                        json!({
+                            "number": k.number,
+                            "masked_key": k.masked_key,
+                            "key_fingerprint": k.key_fingerprint,
+                            "retired": k.retired,
+                            "paused_reason": k.paused_reason,
+                            "seconds_left": k.seconds_left,
+                            "status": latest_jev_key_status(last, k.paused_reason, k.retired),
+                            "last_http_status": last.and_then(|v| v.http_status),
+                        })
+                    })
+                    .collect();
+                json!({ "base_url": base_url, "keys": keys })
+            })
+            .collect(),
+    )
+}
+
+/// Add `endpoints` (saved keys and their status) to a `publicJevConfig` object. Like Node, the
+/// usage lookup is best effort: without it a key's status comes from its pause alone.
+async fn with_jev_endpoints(
+    d: &P5Deps,
+    cfg: &vm2_jscompat::json::Value,
+    out: &mut Map<String, Value>,
+) {
+    let health = d.jev.as_ref().map(|j| j.health()).unwrap_or_default();
+    let endpoints = configured_jev_endpoints(&JevConfig::from_normalized(cfg), &health);
+    let mut seen = HashSet::new();
+    let fps: Vec<String> = endpoints
+        .iter()
+        .flat_map(|(_, keys)| keys.iter().map(|k| k.key_fingerprint.clone()))
+        .filter(|fp| !fp.is_empty() && seen.insert(fp.clone()))
+        .collect();
+    let stats = d
+        .store
+        .jev_usage()
+        .key_usage_stats(&fps)
+        .await
+        .unwrap_or_default();
+    out.insert("endpoints".into(), jev_endpoints_value(&endpoints, &stats));
 }
 
 /// `latestKeyStatus(last, key)` (`jev-usage-repo.mjs:110-119`).
@@ -2555,7 +2604,9 @@ async fn jev_scope_inventory(d: &P5Deps, selected: &Value) -> Value {
         vm2_jscompat::json::Value::Array(a) => a,
         _ => Vec::new(),
     };
-    let inv = vm2_review::jev::scope::build_scope_inventory(&vms, &selected);
+    let envs: Vec<vm2_jscompat::json::Value> =
+        d.scope_vms.gemini_envs().await.iter().map(to_js).collect();
+    let inv = vm2_review::jev::scope::build_scope_inventory(&vms, &selected, &envs);
     let mut out = match from_js(&inv) {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -2583,6 +2634,7 @@ pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    with_jev_endpoints(d, &cfg, &mut out).await;
     let selected = out
         .get("account_platform_plans")
         .cloned()
@@ -2688,6 +2740,7 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
                 Value::Object(m) => m,
                 _ => Map::new(),
             };
+            with_jev_endpoints(&d, &stored, &mut out).await;
             let selected = out
                 .get("account_platform_plans")
                 .cloned()
@@ -2815,14 +2868,24 @@ fn distill_file(d: &P5Deps) -> std::path::PathBuf {
 }
 
 /// distill-detect.mjs:428 `loadDistillRules(file)` (missing / unreadable → factory defaults).
+/// Tries `config/distill-rules.json` then legacy `src/config/distill-rules.json` (skipping
+/// unreadable/malformed files so panel matches `Vm2RiskEngine` / `RiskSnapshotStore`).
 fn load_distill(d: &P5Deps) -> vm2_review::distill::DistillRules {
     let factory = d
         .distill_factory
         .clone()
         .unwrap_or_else(vm2_review::distill::DistillRules::blank);
-    let raw = std::fs::read_to_string(distill_file(d))
-        .ok()
-        .and_then(|t| vm2_jscompat::json::parse(&t).ok());
+    let primary = d.config_root.join("config").join("distill-rules.json");
+    let legacy = d
+        .config_root
+        .join("src")
+        .join("config")
+        .join("distill-rules.json");
+    let raw = [primary, legacy].into_iter().find_map(|path| {
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| vm2_jscompat::json::parse(&t).ok())
+    });
     match raw {
         Some(v) => vm2_review::distill::normalize_distill_rules(Some(&v), Some(&factory)),
         None => {
@@ -3091,7 +3154,9 @@ async fn evidence_list(
     match d.store.evidence_files().list(&f).await {
         Ok(items) => json(
             StatusCode::OK,
-            &ok(json!({ "items": items, "stats": (store.stats)(), "config": store.config })),
+            &ok(
+                json!({ "items": items, "stats": (store.stats)(), "config": store.effective_config() }),
+            ),
         ),
         Err(e) => store_failed(&e),
     }
@@ -3133,7 +3198,9 @@ async fn evidence_pin(
     let Some(id) = evidence_id_of(&meta, "/pin") else {
         return crate::response::internal_error();
     };
-    let cfg_days = store.config["pin_days"].as_f64().unwrap_or(60.0);
+    let cfg_days = store.effective_config()["pin_days"]
+        .as_f64()
+        .unwrap_or(60.0);
     let raw_days = body.get("days").filter(|v| !v.is_null());
     let n = match raw_days {
         Some(v) => js_to_number(Some(v)),
@@ -3279,7 +3346,11 @@ async fn evidence_read(
         Ok(b) => b,
         Err(e) => return unreadable(e.to_string()),
     };
-    let max = (store.config["max_body_mb"].as_f64().unwrap_or(64.0) * 4.0).max(128.0) as u64
+    let max = (store.effective_config()["max_body_mb"]
+        .as_f64()
+        .unwrap_or(64.0)
+        * 4.0)
+        .max(128.0) as u64
         * 1024
         * 1024;
     let text = {
@@ -3744,6 +3815,19 @@ mod jev_usage_key_tests {
         assert!(keys[2].retired);
         assert_eq!(keys[2].paused_reason, Some("overloaded"));
 
+        // `GET /api/panel/jev-intercept` `endpoints`: the settings page's saved keys per address.
+        let endpoints = jev_endpoints_value(
+            &configured_jev_endpoints(&cfg, &health),
+            &JevKeyUsageStats::default(),
+        );
+        assert_eq!(endpoints[0]["base_url"], "https://api.typesafe.ai");
+        assert_eq!(endpoints[0]["keys"][1]["masked_key"], "demo********3333");
+        assert_eq!(endpoints[1]["base_url"], "https://judge-2.example");
+        assert_eq!(endpoints[1]["keys"][0]["paused_reason"], "overloaded");
+        assert_eq!(endpoints[1]["keys"][0]["status"], "cooling");
+        assert_eq!(endpoints[2]["base_url"], "https://keyless.example");
+        assert_eq!(endpoints[2]["keys"], json!([]));
+
         let mut stats = JevKeyUsageStats::default();
         stats.totals.insert(
             keys[0].key_fingerprint.clone(),
@@ -4085,5 +4169,223 @@ mod phase3_risk_panel_tests {
         let _ = client
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
             .await;
+    }
+
+    #[tokio::test]
+    async fn p0_risk_aggregated_logs_and_missing_debug_no_nested_pool_under_cap_4() {
+        use crate::config::{Env, PanelConfig};
+        use crate::p5::P5Deps;
+        use crate::state::PanelStateBuilder;
+        use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+        use crate::usage::UsageDeps;
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use http_body_util::BodyExt as _;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tower::ServiceExt as _;
+
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "p0_conn_panel_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!(r#"CREATE SCHEMA "{schema}""#))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let schema_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(schema_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+
+        let opts = gateway_store::PgPoolOptions {
+            max_size: 4,
+            wait_timeout: Duration::from_secs(2),
+            ..gateway_store::PgPoolOptions::default()
+        };
+        let pool = gateway_store::build_pg_pool_with_options(&schema_url, &opts).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+
+        let now_iso = iso_from_ms(store.now_ms());
+        {
+            let c = pool.get().await.expect("seed conn");
+            c.execute(
+                "INSERT INTO users (id, email, username, password_hash, role, status)
+                 VALUES ('u1', 'u1@test.local', 'u1', 'hash', 'user', 'active')",
+                &[],
+            )
+            .await
+            .expect("seed user");
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, user_id, status, created_at)
+                 VALUES ('k1', 'key-1', 'sk-test-k1', 'kh-1', 'sk-1', 'u1', 'active', $1)",
+                &[&now_iso],
+            )
+            .await
+            .expect("seed key");
+            c.execute(
+                "INSERT INTO usage_logs (
+                    id, request_id, created_at, model, status, upstream_status, attempt_count,
+                    via, final_state, error_code, error_message, inbound_device_id, session_id,
+                    user_id, api_key_id
+                 ) VALUES (
+                    'ul-risk-1', 'req-risk-1', $1, 'claude-sonnet-4-6', 400, 400, 1,
+                    'hard-regex', 'policy_blocked', 'policy_blocked',
+                    '请求被协议拦截: auto_malicious (dyn_test_1)', 'dev-1', 'sess-1', 'u1', 'k1'
+                 )",
+                &[&now_iso],
+            )
+            .await
+            .expect("seed risk usage log");
+            let dbg_json = json!({
+                "request_id": "req-ev-dbg-1",
+                "created_at": now_iso,
+                "status": 400,
+                "via": "refusal-guard",
+                "api_key_id": "k1",
+            })
+            .to_string();
+            let sum_json = json!({
+                "id": "ul-ev-dbg-1",
+                "request_id": "req-ev-dbg-1",
+                "created_at": now_iso,
+                "status": 400,
+                "via": "refusal-guard",
+                "api_key_id": "k1",
+            })
+            .to_string();
+            c.execute(
+                "INSERT INTO refusal_evidence_logs (request_id, summary_json, debug_json, attempts_json, created_at, updated_at)
+                 VALUES ('req-ev-dbg-1', $1, $2, '[]', $3, $3)",
+                &[&sum_json, &dbg_json, &now_iso],
+            )
+            .await
+            .expect("seed refusal evidence for missing-debug detail");
+            c.execute(
+                "INSERT INTO refusal_evidence_logs (request_id, summary_json, debug_json, attempts_json, created_at, updated_at)
+                 VALUES ('req-risk-1', $1, $2, '[]', $3, $3)",
+                &[&sum_json, &dbg_json, &now_iso],
+            )
+            .await
+            .expect("seed refusal evidence for risk row");
+        }
+
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("KIN_API_KEY", "sk-p0-conn-master"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-pass-123"),
+        ]));
+        let usage = Arc::new(UsageDeps::new(store.clone()));
+        let risk_store = gateway_store::vm2_risk_repo::Vm2RiskStore::new(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            Arc::new(gateway_store::GatewayCache::new(
+                gateway_store::GatewayCacheConfig::default(),
+            )),
+        );
+        let risk_index = Arc::new(vm2_risk::index::RiskIndex::default());
+        let risk_writer = Arc::new(vm2_risk::writer::RiskWriter::start(risk_store, risk_index));
+        let p5 = Arc::new(P5Deps::new(
+            store.clone(),
+            risk_writer,
+            Arc::new(vm2_review::jev::builtins::JevBuiltins::fallback_graceful()),
+        ));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(usage)
+        .p5(p5)
+        .build();
+        let app = crate::app::panel_app(state);
+
+        let run_batch = |app: axum::Router, concurrency: usize, since: String| async move {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..concurrency {
+                let router = app.clone();
+                let uri = if i % 2 == 0 {
+                    format!("/api/panel/risk/aggregated-logs?since={since}")
+                } else {
+                    "/api/panel/request-logs/req-ev-dbg-1".to_owned()
+                };
+                let is_risk = i % 2 == 0;
+                set.spawn(async move {
+                    let req = Request::builder()
+                        .method("GET")
+                        .uri(&uri)
+                        .header("authorization", "Bearer sk-p0-conn-master")
+                        .body(Body::empty())
+                        .unwrap();
+                    let res = router.oneshot(req).await.expect("oneshot");
+                    let status = res.status();
+                    let body = res.into_body().collect().await.unwrap().to_bytes();
+                    let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    (is_risk, status, json)
+                });
+            }
+            let mut done = 0usize;
+            while let Some(joined) = set.join_next().await {
+                let (is_risk, status, json) = joined.expect("task panic");
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "concurrent request (is_risk={is_risk}) failed under pool cap 4: {json}"
+                );
+                if is_risk {
+                    assert_eq!(json["ok"], true);
+                    assert_eq!(json["data"]["total_events"], 1);
+                } else {
+                    assert_eq!(json["ok"], true);
+                    assert_eq!(json["item"]["request_id"], "req-ev-dbg-1");
+                }
+                done += 1;
+            }
+            assert_eq!(done, concurrency);
+        };
+
+        let since = "2020-01-01T00:00:00.000Z".to_owned();
+        run_batch(app.clone(), 4, since.clone()).await;
+        run_batch(app.clone(), 16, since).await;
+
+        if let Ok(c) = admin.get().await {
+            let _ = c
+                .batch_execute(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                .await;
+        }
     }
 }

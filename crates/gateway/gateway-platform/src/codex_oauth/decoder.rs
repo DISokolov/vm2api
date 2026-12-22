@@ -7,13 +7,14 @@ use gateway_ir::{
     CanonicalStreamError, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage,
     MediaKind, MediaSource, SealedBlob, VendorProto,
 };
+use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use gateway_proto::wire::openai_responses::{
-    is_responses_video_item, record_codex_encrypted_content_owner,
+    is_responses_callback_item, record_codex_encrypted_content_owner,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
 struct ReasoningItemState {
@@ -56,6 +57,7 @@ struct ToolCallItemState {
 /// `tool_arguments_mismatch` guard, and `response.completed`/`incomplete`/`failed`).
 #[derive(Debug, Default)]
 pub struct ResponsesUpstreamEventDecoder {
+    ids: ResponseIds,
     pub(crate) response_tier: Option<CompactString>,
     origin_account_id: Option<CompactString>,
     message_started: bool,
@@ -71,10 +73,12 @@ pub struct ResponsesUpstreamEventDecoder {
     reasoning_slots: Vec<ReasoningItemState>,
     text_by_key: HashMap<String, usize>,
     text_slots: Vec<TextItemState>,
-    images_sent: std::collections::HashSet<String>,
-    compactions_sent: std::collections::HashSet<u64>,
-    video_by_key: HashMap<String, u32>,
-    pending_video: HashMap<u32, Value>,
+    images_sent: HashSet<String>,
+    compactions_sent: HashSet<u64>,
+    callback_by_key: HashMap<String, u32>,
+    pending_callbacks: HashMap<u32, Value>,
+    client_tool_search_calls: HashSet<String>,
+    completed_tool_search_outputs: HashSet<String>,
     tool_by_key: HashMap<String, usize>,
     tool_slots: Vec<ToolCallItemState>,
     open_tool_slot: Option<usize>,
@@ -122,11 +126,7 @@ impl ResponsesUpstreamEventDecoder {
         }
         self.message_started = true;
         out.push(FlatStreamEvent::MessageStart {
-            message_id: if self.message_id.is_empty() {
-                "resp_codex".to_owned()
-            } else {
-                self.message_id.clone()
-            },
+            message_id: self.ids.resolve(&self.message_id, "resp_", 0),
             model: self.model.clone(),
             role: FlatRole::Assistant,
         });
@@ -239,7 +239,9 @@ impl ResponsesUpstreamEventDecoder {
         if slot.output_index.is_none() {
             slot.output_index = output_index;
         }
-        if let Some(cid) = call_id.filter(|s| !s.is_empty()) {
+        if !slot.started_on_stream
+            && let Some(cid) = call_id.filter(|s| !s.trim().is_empty())
+        {
             slot.call_id = cid.to_owned();
         }
         if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
@@ -282,7 +284,7 @@ impl ResponsesUpstreamEventDecoder {
         }
         slot.started_on_stream = true;
         if slot.call_id.is_empty() {
-            slot.call_id = format!("call_{}", slot.slot_seq + 1);
+            slot.call_id = self.ids.synth("call_", slot.slot_seq);
         }
         out.push(FlatStreamEvent::ToolCallStart {
             index: slot.flat_index,
@@ -589,8 +591,7 @@ impl ResponsesUpstreamEventDecoder {
                 let call_id = item
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .or(item_id)
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.trim().is_empty());
                 let raw_name = item
                     .get("name")
                     .and_then(Value::as_str)
@@ -737,7 +738,7 @@ impl ResponsesUpstreamEventDecoder {
                     },
                 });
             }
-            _ if is_responses_video_item(item) => {
+            _ if is_responses_callback_item(item) => {
                 // Calls and their outputs share call_id, so scope aliases by type.
                 // Keep the aliases after completion to deduplicate the terminal replay.
                 let keys = [
@@ -749,21 +750,21 @@ impl ResponsesUpstreamEventDecoder {
                     idx_key.map(|key| format!("{item_type}:{key}")),
                 ];
                 if !is_done && keys.iter().all(Option::is_none) {
-                    return; // No identity with which to pair a subsequent .done.
+                    return;
                 }
                 let existing = keys
                     .iter()
                     .flatten()
-                    .find_map(|key| self.video_by_key.get(key).copied());
+                    .find_map(|key| self.callback_by_key.get(key).copied());
                 let index = existing.unwrap_or_else(|| self.alloc_index());
-                self.video_by_key
+                self.callback_by_key
                     .extend(keys.into_iter().flatten().map(|key| (key, index)));
 
                 let mut payload = if let Some(index) = existing {
                     if !is_done {
                         return;
                     }
-                    let Some(mut added) = self.pending_video.remove(&index) else {
+                    let Some(mut added) = self.pending_callbacks.remove(&index) else {
                         return;
                     };
                     // Some upstreams only repeat changed fields on .done.
@@ -782,27 +783,56 @@ impl ResponsesUpstreamEventDecoder {
                 {
                     payload["id"] = Value::from(id);
                 }
-                // A client read may omit execution. Do not lose the call_id if
+                // A client callback may omit execution. Do not lose the call_id if
                 // it only arrives on the terminal replay of a sparse .done.
-                if is_done
-                    && payload["execution"] != "server"
-                    && payload["file_id"].is_null()
-                    && payload["call_id"]
-                        .as_str()
-                        .is_none_or(|s| s.trim().is_empty())
-                {
-                    self.pending_video.insert(index, payload);
+                let needs_call_id = if item_type == "tool_search_output" {
+                    payload["execution"] != "server"
+                        && payload["tools"].is_null()
+                        && payload["call_id"]
+                            .as_str()
+                            .is_none_or(|s| s.trim().is_empty())
+                } else {
+                    payload["execution"] != "server"
+                        && payload["file_id"].is_null()
+                        && payload["call_id"]
+                            .as_str()
+                            .is_none_or(|s| s.trim().is_empty())
+                };
+                if is_done && needs_call_id {
+                    self.pending_callbacks.insert(index, payload);
                     return;
                 }
                 self.ensure_message_started(out);
                 let sealed = if is_done {
+                    if item_type == "tool_search_call"
+                        && payload["execution"].as_str() != Some("server")
+                        && !matches!(
+                            payload["status"].as_str(),
+                            Some("failed" | "incomplete" | "cancelled")
+                        )
+                    {
+                        if let Some(cid) = payload["call_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.client_tool_search_calls.insert(cid.to_owned());
+                        }
+                    } else if item_type == "tool_search_output"
+                        && let Some(cid) = payload["call_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        self.completed_tool_search_outputs.insert(cid.to_owned());
+                    }
                     SealedBlob::Opaque {
                         proto: VendorProto::OpenAiResponses,
                         payload,
                     }
                 } else {
-                    self.pending_video.insert(index, payload.clone());
-                    SealedBlob::ResponsesVideoItemAdded { item: payload }
+                    self.pending_callbacks.insert(index, payload.clone());
+                    SealedBlob::ResponsesCallbackItemAdded { item: payload }
                 };
                 out.push(FlatStreamEvent::SealedThinking { index, sealed });
             }
@@ -1320,7 +1350,12 @@ impl ResponsesUpstreamEventDecoder {
                     out.push(FlatStreamEvent::Usage(usage));
                 }
 
-                let stop_reason = resolve_responses_stop_reason(ev_type, resp, self.saw_tool_call);
+                let has_tool_call = self.saw_tool_call
+                    || self
+                        .client_tool_search_calls
+                        .iter()
+                        .any(|cid| !self.completed_tool_search_outputs.contains(cid));
+                let stop_reason = resolve_responses_stop_reason(ev_type, resp, has_tool_call);
                 self.emitted_stop = true;
                 self.terminated = true;
                 out.push(FlatStreamEvent::Stop {

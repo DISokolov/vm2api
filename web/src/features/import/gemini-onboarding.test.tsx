@@ -11,9 +11,22 @@ import {
   GeminiOnboardingPanel,
   fetchGeminiOnboarding,
   type GeminiOnboarding,
+  onboardingFailedSyncKey,
   onboardingNotice,
   retryGeminiOnboarding,
 } from './gemini-onboarding'
+
+const retryClicks = vi.hoisted(() => [] as Array<() => Promise<void>>)
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      if (props.onClick) retryClicks.push(props.onClick as never)
+      return actual.Button(props)
+    },
+  }
+})
 
 function onboarding(
   override: Partial<GeminiOnboarding> = {},
@@ -177,6 +190,23 @@ test('unsafe verification and appeal links are never rendered', () => {
   expect(html).not.toContain('javascript:')
   expect(text(html)).not.toContain('前往 Google 验证')
   expect(text(html)).not.toContain('提交申诉')
+
+  const oauthPathHtml = render(
+    <GeminiOnboardingPanel
+      onboarding={onboarding(
+        { status: 'failed', current_step: 'smoke_chat' },
+        {
+          smoke_chat: {
+            status: 'failed',
+            error_code: 'gemini_account_verification_required',
+            validation_url: 'https://accounts.google.com/o/oauth2/auth?sarp=1',
+          },
+        }
+      )}
+    />
+  )
+  expect(oauthPathHtml).not.toContain('/o/oauth2/')
+  expect(text(oauthPathHtml)).not.toContain('前往 Google 验证')
 })
 
 test('redacts host text and rejects encoded action parameters', () => {
@@ -341,4 +371,167 @@ test('gated environments never read as ready in the list', () => {
   })
   expect(runningStatus.availability).toBe('unavailable')
   expect(runningStatus.tone.text).toBe('接入验证中（暂不可调度）')
+})
+
+test('failed smoke_chat step and notice render fallback validation_url when step omits it', () => {
+  const verifyUrl =
+    'https://accounts.google.com/v3/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7&authuser'
+  const ob = onboarding(
+    { status: 'failed', current_step: 'smoke_chat' },
+    {
+      probe_models: { status: 'completed', models_count: 4 },
+      smoke_chat: {
+        status: 'failed',
+        error_code: 'gemini_account_verification_required',
+        error_message: 'Verify your account to continue.',
+      },
+    }
+  )
+  const panelHtml = render(
+    <GeminiOnboardingPanel onboarding={ob} fallbackValidationUrl={verifyUrl} />
+  )
+  expect(panelHtml).toContain('前往 Google 验证')
+  expect(panelHtml).toContain('sarp=1&amp;scc=1')
+
+  const noticeHtml = render(
+    <GeminiOnboardingNotice
+      environment={{
+        id: 'g-1',
+        onboarding: ob,
+        validation_url: verifyUrl,
+      }}
+    />
+  )
+  expect(noticeHtml).toContain('前往 Google 验证')
+  expect(noticeHtml).toContain('首次对话验证')
+
+  const appealUrl = 'https://support.google.com/accounts/contact/disabled2'
+  const suspendedOb = onboarding(
+    { status: 'failed', current_step: 'smoke_chat' },
+    {
+      probe_models: { status: 'completed', models_count: 4 },
+      smoke_chat: {
+        status: 'failed',
+        error_code: 'gemini_account_suspended',
+        error_message: 'Your account has been suspended.',
+      },
+    }
+  )
+  const appealNoticeHtml = render(
+    <GeminiOnboardingNotice
+      environment={{
+        id: 'g-2',
+        onboarding: suspendedOb,
+        appeal_url: appealUrl,
+      }}
+    />
+  )
+  expect(appealNoticeHtml).toContain('提交申诉')
+  expect(appealNoticeHtml).toContain(appealUrl)
+
+  const timeoutOb = onboarding(
+    { status: 'failed', current_step: 'smoke_chat' },
+    {
+      probe_models: { status: 'completed', models_count: 4 },
+      smoke_chat: {
+        status: 'failed',
+        error_code: 'gemini_inference_timeout',
+        error_message: 'Timed out.',
+      },
+    }
+  )
+  const staleTimeoutNoticeHtml = render(
+    <GeminiOnboardingNotice
+      environment={{
+        id: 'g-3',
+        onboarding: timeoutOb,
+        validation_url: verifyUrl,
+        appeal_url: appealUrl,
+      }}
+    />
+  )
+  expect(staleTimeoutNoticeHtml).not.toContain('前往 Google 验证')
+  expect(staleTimeoutNoticeHtml).not.toContain('提交申诉')
+})
+
+test('onboardingFailedSyncKey detects failure transitions and newly recovered action URLs', () => {
+  expect(onboardingFailedSyncKey(null, null)).toBeNull()
+  expect(
+    onboardingFailedSyncKey(
+      onboarding({ status: 'running', current_step: 'smoke_chat' }),
+      null
+    )
+  ).toBeNull()
+  expect(
+    onboardingFailedSyncKey(
+      onboarding({ status: 'completed', current_step: null }),
+      null
+    )
+  ).toBeNull()
+
+  const failedNoUrl = onboarding(
+    { status: 'failed', current_step: 'smoke_chat', run_id: 'run-1' },
+    {
+      probe_models: { status: 'completed', models_count: 4 },
+      smoke_chat: {
+        status: 'failed',
+        error_code: 'gemini_account_verification_required',
+        error_message: 'Verify your account to continue.',
+      },
+    }
+  )
+  const keyNoUrl = onboardingFailedSyncKey(failedNoUrl, {}, 'run-1')
+  expect(keyNoUrl).toBe('run-1:smoke_chat:false:false')
+
+  const keyWithRecoveredUrl = onboardingFailedSyncKey(
+    failedNoUrl,
+    {
+      validation_url:
+        'https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini',
+    },
+    'run-1'
+  )
+  expect(keyWithRecoveredUrl).toBe('run-1:smoke_chat:true:false')
+  expect(keyWithRecoveredUrl).not.toBe(keyNoUrl)
+})
+
+test('ignores a second retry click while the first request is still in flight', async () => {
+  let fail!: (error: Error) => void
+  const fetchMock = vi.fn(
+    () => new Promise<Response>((_resolve, reject) => (fail = reject))
+  )
+  const storage = new Map<string, string>()
+  vi.stubGlobal('location', { pathname: '/', search: '' })
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  })
+  setSession('test-session-token')
+  vi.stubGlobal('fetch', fetchMock)
+  retryClicks.length = 0
+  render(
+    <GeminiOnboardingNotice
+      environment={{
+        id: 'g-1',
+        onboarding: onboarding(
+          { status: 'failed', current_step: 'probe_models' },
+          { probe_models: { status: 'failed' } }
+        ),
+      }}
+    />
+  )
+  const retry = retryClicks[retryClicks.length - 1]
+  const first = retry()
+  void retry()
+  await new Promise((r) => setTimeout(r, 0))
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+
+  // 失败后放开，可以再试
+  fail(new Error('offline'))
+  await first
+  void retry()
+  await new Promise((r) => setTimeout(r, 0))
+  expect(fetchMock).toHaveBeenCalledTimes(2)
 })

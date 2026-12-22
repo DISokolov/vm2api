@@ -7,6 +7,239 @@ use super::support::{
 };
 use gateway_proto::convert::parse_inbound_normalized;
 
+#[test]
+fn responses_parent_requires_codex_cli_identity() {
+    for (ua, expected) in [
+        ("example/1", None),
+        ("codex_cli_rs/0.174.0", Some("P")),
+        ("codex_exec/0.173.0 (Debian 13.0.0; x86_64)", Some("P")),
+    ] {
+        let body = json!({"model":"gpt-5.4","parent_thread_id":"P","input":"Compare the two example documents in detail.","tools":[{"type":"web_search"}]});
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static(ua));
+        headers.insert("originator", HeaderValue::from_static("codex_exec"));
+        headers.insert("session_id", HeaderValue::from_static("Q"));
+        let ctx = UnifiedRequestContext {
+            request_id: "example-request".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            api_key: ApiKeyAuthRecord::default(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
+            .unwrap()
+            .facts;
+        let parent = extract_inbound_parent_session_id(
+            &ctx.headers,
+            &body,
+            WireProtocol::OpenAiResponses,
+            "",
+        );
+        let identity = resolve_unified_scheduler_identity(
+            &ctx,
+            &facts,
+            &"p".into(),
+            None,
+            &body,
+            parent.as_ref(),
+            false,
+        );
+        assert_eq!(identity.parent_session_id.as_deref(), expected);
+    }
+}
+
+/// Runs the production identity path for one Codex Responses turn.
+fn codex_turn_identity(
+    kind: InboundEndpointKind,
+    hdrs: &[(&'static str, &'static str)],
+    body: Value,
+) -> request_prep::UnifiedSchedulerIdentityResolution {
+    let mut headers = HeaderMap::new();
+    for (k, v) in hdrs {
+        headers.insert(*k, HeaderValue::from_static(v));
+    }
+    let ctx = UnifiedRequestContext {
+        request_id: "codex-thread-turn".into(),
+        endpoint_kind: kind,
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        headers,
+        raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+        api_key: ApiKeyAuthRecord::default(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
+        .unwrap()
+        .facts;
+    let parent = extract_inbound_parent_session_id(
+        &ctx.headers,
+        &body,
+        ctx.endpoint_kind.wire_protocol(),
+        facts.session_key.as_deref().unwrap_or_default(),
+    );
+    resolve_unified_scheduler_identity(
+        &ctx,
+        &facts,
+        &"p".into(),
+        None,
+        &body,
+        parent.as_ref(),
+        false,
+    )
+}
+
+const CODEX_ROOT: &str = "01a296cb-4931-7d92-be8a-e75a05f0daad";
+const CODEX_TASK: &str = "Audit the scheduler crate for lock ordering problems and report each finding with its file, line and a minimal reproduction.";
+
+/// #4716: Codex 0.179 `spawn_agent` / guardian children reuse the root `session-id`
+/// (and, for `spawn_agent`, its `prompt_cache_key`), so they used to share the root's
+/// SessionGate FIFO. Each thread now gets its own key and every child is charged to the
+/// root, including app-server hosts (T3 Code) whose UA carries no `codex_*` version.
+#[test]
+fn codex_child_threads_queue_independently_under_the_root() {
+    let turn = |ua: &'static str, thread: &'static str, subagent: Option<&'static str>| {
+        let mut hdrs = vec![
+            ("user-agent", ua),
+            ("originator", "codex_exec"),
+            ("session-id", CODEX_ROOT),
+            ("thread-id", thread),
+        ];
+        if let Some(kind) = subagent {
+            hdrs.push(("x-codex-parent-thread-id", CODEX_ROOT));
+            hdrs.push(("x-openai-subagent", kind));
+        }
+        // Guardian children prefix the cache key but keep the root `session-id`.
+        let pck = match subagent {
+            Some("guardian") => format!("guardian:{CODEX_ROOT}"),
+            _ => CODEX_ROOT.to_owned(),
+        };
+        codex_turn_identity(
+            InboundEndpointKind::OpenAiResponsesHttp,
+            &hdrs,
+            json!({"model":"gpt-5.5","prompt_cache_key":pck,"store":false,
+                "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+        )
+    };
+    let exec = "codex_exec/0.179.0 (Mac OS 27.3.0; arm64) unknown (codex_exec; 0.179.0)";
+    let host = "t3code/0.179.0 (Mac OS 27.3.0; arm64) unknown (t3code; 0.0.1)";
+    let main = turn(exec, CODEX_ROOT, None);
+    assert_eq!(main.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    assert_eq!(main.parent_session_id, None);
+    let children = [
+        turn(
+            exec,
+            "01a296cb-49d9-7f22-9964-d6afd93c7d7d",
+            Some("collab_spawn"),
+        ),
+        turn(
+            host,
+            "01a296cb-49e0-7163-b23c-793a91490fe8",
+            Some("collab_spawn"),
+        ),
+        turn(
+            exec,
+            "01a2970c-b704-7273-baa8-3060fb9ff33e",
+            Some("guardian"),
+        ),
+    ];
+    let mut keys = std::collections::HashSet::from([main.effective_pre_session_id.clone()]);
+    for child in &children {
+        assert_eq!(child.session_id_source.as_deref(), Some("subagent"));
+        assert_eq!(child.parent_session_id.as_deref(), Some(CODEX_ROOT));
+        assert!(keys.insert(child.effective_pre_session_id.clone()));
+    }
+    assert_eq!(keys.len(), 4);
+}
+
+/// WS turns lose the upgrade-scoped headers (`x-codex-parent-thread-id`, turn metadata),
+/// so a child must be recognised from `client_metadata` alone.
+#[test]
+fn codex_ws_child_thread_is_recognised_from_client_metadata() {
+    let child = "01a296cd-97f3-7270-a61a-3bfb52179be0";
+    let ws = codex_turn_identity(
+        InboundEndpointKind::OpenAiResponsesWs,
+        &[("user-agent", "t3code/0.179.0"), ("originator", "t3code")],
+        json!({"type":"response.create","model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":child,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"guardian"}}),
+    );
+    let http = codex_turn_identity(
+        InboundEndpointKind::OpenAiResponsesHttp,
+        &[
+            ("user-agent", "codex_exec/0.179.0"),
+            ("session-id", CODEX_ROOT),
+            ("thread-id", child),
+            ("x-codex-parent-thread-id", CODEX_ROOT),
+        ],
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+    );
+    assert_eq!(ws.session_id_source.as_deref(), Some("subagent"));
+    assert_eq!(ws.parent_session_id.as_deref(), Some(CODEX_ROOT));
+    assert_eq!(ws.effective_pre_session_id, http.effective_pre_session_id);
+    assert_ne!(ws.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    // The same thread fields on other protocols never derive a Codex child key.
+    for (kind, body) in [
+        (
+            InboundEndpointKind::AnthropicMessages,
+            json!({"model":"claude-sonnet-4-6","max_tokens":64,
+                "messages":[{"role":"user","content":CODEX_TASK}]}),
+        ),
+        (
+            InboundEndpointKind::OpenAiChatCompletions,
+            json!({"model":"gpt-5.5","messages":[{"role":"user","content":CODEX_TASK}]}),
+        ),
+    ] {
+        let mut body = body;
+        body["client_metadata"] =
+            json!({"session_id":CODEX_ROOT,"thread_id":child,"parent_thread_id":CODEX_ROOT});
+        let other = codex_turn_identity(kind, &[("session-id", CODEX_ROOT)], body);
+        assert_eq!(other.session_id_source.as_deref(), Some("explicit"));
+        assert_eq!(other.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    }
+}
+
+/// A child's own `previous_response_id` chain stays on one key, so it remains ordered.
+#[test]
+fn codex_child_continuation_keeps_the_child_key() {
+    let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
+    let turn = |body: Value| {
+        codex_turn_identity(
+            InboundEndpointKind::OpenAiResponsesWs,
+            &[
+                ("user-agent", "codex_exec/0.179.0"),
+                ("session-id", CODEX_ROOT),
+            ],
+            body,
+        )
+    };
+    let meta =
+        json!({"session_id":CODEX_ROOT,"thread_id":child,"x-codex-parent-thread-id":CODEX_ROOT});
+    let first = turn(
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,"client_metadata":meta,
+        "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+    );
+    let next = turn(
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,"client_metadata":meta,
+        "previous_response_id":"resp_child_turn_1",
+        "input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}),
+    );
+    assert_eq!(first.session_id_source.as_deref(), Some("subagent"));
+    assert_eq!(
+        next.effective_pre_session_id,
+        first.effective_pre_session_id
+    );
+    assert_eq!(next.parent_session_id.as_deref(), Some(CODEX_ROOT));
+}
+
 pub(super) fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_stateless_anthropic_and_gemini()
  {
     let api_key = ApiKeyAuthRecord {
@@ -1863,16 +2096,17 @@ pub(super) async fn execute_unified_excludes_thinking_and_tool_result_from_gate_
     srv_handle.abort();
 }
 
-pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_syncs_headers_and_heals_invalid_blob()
- {
-    use http_body_util::BodyExt;
+fn codex_two_slot_runner(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    keep_pin: bool,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
         PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     struct VmFleetStore {
         routing: Value,
         vms: Vec<gateway_store::VmRuntimeRecord>,
@@ -1910,7 +2144,7 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
         }
     }
     struct RecordingBanGate {
-        bans: Mutex<Vec<String>>,
+        bans: Arc<Mutex<Vec<String>>>,
     }
     #[async_trait::async_trait]
     impl gateway_risk::PreDispatchGate for RecordingBanGate {
@@ -1947,6 +2181,588 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
             gateway_risk::CragLicenseVerdict::Allowed
         }
     }
+
+    let make_codex_node = |id: &str, tier: u16| BackendNodeConfig {
+        node_key: NodeKey::from(format!("codex_vm:{id}")),
+        node_type: NodeType::CodexVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Openai,
+        protocol: None,
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: tier,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+    let eng = Arc::new(SchedulerEngine::with_clock(EngineOptions::default(), clock));
+    eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-codex-sw"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![make_codex_node("cvm-a", 10), make_codex_node("cvm-b", 5)],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                queue_wait_ms: 0,
+                recovery_wait_ms: 0,
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:cvm-a"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("cvm-a"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                        prompt_mask_override: None,
+                    },
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:cvm-b"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("cvm-b"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 2,
+                        prompt_mask_override: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let fleet = Arc::new(VmFleetStore {
+        routing: json!({
+            "failover": { "max_account_switches": 3 },
+            "pool": { "keep_pin_on_model_gate": keep_pin, "session_affinity_first": true }
+        }),
+        vms: vec![
+            gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("cvm-a"),
+                node_key: CompactString::const_new("codex_vm:cvm-a"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-codex-a")),
+                proxy_url: Some(url_a),
+                schedulable: true,
+                ..Default::default()
+            },
+            gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("cvm-b"),
+                node_key: CompactString::const_new("codex_vm:cvm-b"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-codex-b")),
+                proxy_url: Some(url_b),
+                schedulable: true,
+                ..Default::default()
+            },
+        ],
+    });
+    let gate = Arc::new(RecordingBanGate {
+        bans: Arc::default(),
+    });
+    let runner = FailoverRunner::new(
+        Arc::clone(&eng),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        gate.clone(),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(StubLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("ak-codex-sw"),
+        status: CompactString::const_new("active"),
+        ..Default::default()
+    };
+    (runner, api_key, gate.bans.clone())
+}
+
+fn codex_audio_request(
+    api_key: &ApiKeyAuthRecord,
+    id: &str,
+    model: &str,
+    audio: bool,
+) -> UnifiedRequestContext {
+    // Text turns must establish a sticky session, not a short ephemeral probe.
+    let mut content = vec![
+        json!({"type": "input_text", "text": "Keep this conversation open for the next audio turn and reply with OK."}),
+    ];
+    if audio {
+        content.push(json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}));
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("session-id", HeaderValue::from_str(id).unwrap());
+    let body = json!({
+        "model": model, "stream": true,
+        "input": [{"type": "message", "role": "user", "content": content}],
+    });
+    UnifiedRequestContext {
+        request_id: id.into(),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        headers,
+        raw_body: Bytes::from(body.to_string()),
+        api_key: api_key.clone(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    }
+}
+
+/// #4716: a child thread's HTTP continuation that drops `client_metadata` but keeps the
+/// root `prompt_cache_key` must stay on the child's key, with its `subagent` source and root
+/// parent restored from the owner-checked response, instead of joining the root FIFO.
+#[tokio::test]
+async fn codex_child_continuation_without_markers_restores_the_child_identity() {
+    use http_body_util::{BodyExt, Full};
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, server) = spawn_qa_mock_server(move |req| {
+        let n = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        async move {
+            let _ = req.into_body().collect().await;
+            let event = json!({"type":"response.completed",
+                "response":{"id":format!("resp_child_review_{n}"),"status":"completed"}});
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(format!(
+                    "event: response.completed\ndata: {event}\n\n"
+                ))))
+                .unwrap()
+        }
+    })
+    .await;
+    let (runner, key, _) = codex_two_slot_runner(
+        url.clone(),
+        url,
+        Arc::new(scheduler_core::SystemClock),
+        true,
+    );
+    let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
+    let turn = |id: &str, kind: InboundEndpointKind, body: Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert("session-id", HeaderValue::from_static(CODEX_ROOT));
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("codex_exec/0.179.0 (Mac OS 27.3.0; arm64)"),
+        );
+        UnifiedRequestContext {
+            request_id: id.into(),
+            endpoint_kind: kind,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            headers,
+            raw_body: Bytes::from(body.to_string()),
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    };
+    let run = |ctx| async {
+        match runner.execute_unified(ctx).await.unwrap() {
+            UnifiedExecutionOutcome::Stream(mut response) => {
+                assert_eq!(response.status, StatusCode::OK);
+                while response.body_rx.recv().await.is_some() {}
+                response.response_metadata
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let first = run(turn(
+        "child-first",
+        InboundEndpointKind::OpenAiResponsesHttp,
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":child,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"collab_spawn"}}),
+    ))
+    .await;
+    let child_key = first.root_session_id.clone().unwrap();
+    assert_ne!(child_key, CODEX_ROOT);
+    assert_eq!(first.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    let next = run(turn(
+        "child-next",
+        InboundEndpointKind::OpenAiResponsesHttp,
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":CODEX_ROOT,
+            "previous_response_id":"resp_child_review_1",
+            "input":[{"type":"message","role":"user","content":"continue"}]}),
+    ))
+    .await;
+    assert_eq!(next.root_session_id.as_deref(), Some(child_key.as_str()));
+    assert_eq!(next.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    // A guardian child keeps its `guardian:<root>` cache key on every turn. Its unmarked
+    // continuations over HTTP and the WS global fallback must still restore the child.
+    let guardian = "01a2970c-b704-7273-baa8-3060fb9ff33e";
+    let guardian_key = format!("guardian:{CODEX_ROOT}");
+    let first = run(turn(
+        "guardian-first",
+        InboundEndpointKind::OpenAiResponsesHttp,
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":guardian_key,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":guardian,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"guardian"}}),
+    ))
+    .await;
+    let guardian_child = first.root_session_id.clone().unwrap();
+    assert_ne!(guardian_child, child_key);
+    assert_eq!(first.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    for (id, kind, previous) in [
+        (
+            "guardian-http",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "resp_child_review_3",
+        ),
+        (
+            "guardian-ws",
+            InboundEndpointKind::OpenAiResponsesWs,
+            "resp_child_review_4",
+        ),
+    ] {
+        let mut body = json!({"model":"gpt-5.4","stream":true,
+            "prompt_cache_key":guardian_key,"previous_response_id":previous,
+            "input":[{"type":"message","role":"user","content":"continue"}]});
+        if matches!(kind, InboundEndpointKind::OpenAiResponsesWs) {
+            body["type"] = json!("response.create");
+        }
+        let next = run(turn(id, kind, body)).await;
+        assert_eq!(
+            next.root_session_id.as_deref(),
+            Some(guardian_child.as_str()),
+            "{id}"
+        );
+        assert_eq!(next.subagent_parent.as_deref(), Some(CODEX_ROOT), "{id}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn codex_oversized_history_resumes_only_on_its_owner() {
+    use http_body_util::{BodyExt, Full};
+    let previous_ids = Arc::new(Mutex::new(Vec::new()));
+    let observed = previous_ids.clone();
+    let (url, server) = spawn_qa_mock_server(move |req| {
+        let observed = observed.clone();
+        async move {
+            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let mut ids = observed.lock().unwrap();
+            ids.push(body["previous_response_id"].clone());
+            let event = json!({"type":"response.completed", "response":{
+                "id":format!("resp_large_{}", ids.len()), "status":"completed"
+            }});
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(format!(
+                    "event: response.completed\ndata: {event}\n\n"
+                ))))
+                .unwrap()
+        }
+    })
+    .await;
+    let (runner, mut key, _) = codex_two_slot_runner(
+        url.clone(),
+        url,
+        Arc::new(scheduler_core::SystemClock),
+        true,
+    );
+    key.role = "master".into();
+    for (pin, previous) in [
+        ("cvm-a", None),
+        ("cvm-a", Some("resp_large_1")),
+        ("cvm-b", Some("resp_large_2")),
+    ] {
+        let mut turn = codex_audio_request(&key, "large", "gpt-6.3-astra", false);
+        turn.request_id = previous.unwrap_or("first").into();
+        turn.headers
+            .insert("x-kin-pin-vm", HeaderValue::from_static(pin));
+        let mut body: Value = serde_json::from_slice(&turn.raw_body).unwrap();
+        if let Some(id) = previous {
+            assert!(runner.previous_responses().has_codex_owner(id));
+            assert!(!runner.previous_responses().contains_fresh(id));
+            body["previous_response_id"] = json!(id);
+        } else {
+            body["input"] = json!("x".repeat(4 * 1024 * 1024 + 1));
+        }
+        turn.raw_body = Bytes::from(body.to_string());
+        match runner.execute_unified(turn).await.unwrap() {
+            UnifiedExecutionOutcome::Stream(mut response) if pin == "cvm-a" => {
+                assert_eq!(response.status, StatusCode::OK);
+                while response.body_rx.recv().await.is_some() {}
+            }
+            UnifiedExecutionOutcome::Immediate(response) if pin == "cvm-b" => {
+                assert_eq!(response.status, StatusCode::BAD_REQUEST);
+                assert!(
+                    String::from_utf8_lossy(&response.body).contains("previous_response_not_found")
+                );
+            }
+            other => panic!("{pin}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        *previous_ids.lock().unwrap(),
+        [Value::Null, json!("resp_large_1")]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry() {
+    use http_body_util::{BodyExt, Full};
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let server = |slot: &'static str| {
+        let hits = hits.clone();
+        spawn_qa_mock_server(move |req| {
+            let hits = hits.clone();
+            async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let body = String::from_utf8_lossy(&body);
+                let audio = body.contains("data:audio/wav;base64,UklGRg==");
+                hits.lock().unwrap().push((slot, audio));
+                if audio && (slot == "a" || body.contains("reject historical audio")) {
+                    return http::Response::builder().status(400)
+                        .header("x-kin-upstream-sent", "1")
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from_static(br#"{"error":{"type":"invalid_request_error","code":"invalid_value","param":"input","message":"Audio input is not supported by this model."}}"#))).unwrap();
+                }
+                let event = json!({"type":"response.completed", "response":{
+                    "id":format!("resp_audio_{slot}"), "status":"completed", "usage":{"input_tokens":1,"output_tokens":1}
+                }});
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Full::new(Bytes::from(format!(
+                        "event: response.completed\ndata: {event}\n\n"
+                    ))))
+                    .unwrap()
+            }
+        })
+    };
+    let (a, server_a) = server("a").await;
+    let (b, server_b) = server("b").await;
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
+    let (runner, api_key, bans) = codex_two_slot_runner(a.clone(), b.clone(), clock.clone(), true);
+    let run = async |request, expected| {
+        let outcome = runner.execute_unified(request).await.unwrap();
+        match outcome {
+            UnifiedExecutionOutcome::Stream(mut response) => {
+                assert_eq!(response.status, expected);
+                while response.body_rx.recv().await.is_some() {}
+            }
+            UnifiedExecutionOutcome::Immediate(response) => {
+                assert_eq!(response.status, expected);
+                assert!(
+                    String::from_utf8_lossy(&response.body)
+                        .to_ascii_lowercase()
+                        .contains("audio"),
+                    "{}",
+                    String::from_utf8_lossy(&response.body)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let model = "gpt-6.3-astra";
+    let home_turn = |id: &str, audio| {
+        let mut request = codex_audio_request(&api_key, id, model, audio);
+        request
+            .headers
+            .insert("session-id", HeaderValue::from_static("audio-home"));
+        request
+    };
+    run(home_turn("bind-a", false), StatusCode::OK).await;
+    run(home_turn("borrow-b", true), StatusCode::OK).await;
+    let mut resume_b = home_turn("resume-b", false);
+    let mut body: Value = serde_json::from_slice(&resume_b.raw_body).unwrap();
+    assert_eq!(
+        runner
+            .previous_responses()
+            .lookup_session_root("resp_audio_b")
+            .as_deref(),
+        Some("audio-home")
+    );
+    body["previous_response_id"] = json!("resp_audio_b");
+    resume_b.raw_body = Bytes::from(body.to_string());
+    run(resume_b, StatusCode::OK).await;
+    run(home_turn("text-on-a", false), StatusCode::OK).await;
+    let mut continuation = home_turn("continue-a", true);
+    let mut body: Value = serde_json::from_slice(&continuation.raw_body).unwrap();
+    body["previous_response_id"] = json!("resp_audio_a");
+    continuation.raw_body = Bytes::from(body.to_string());
+    run(continuation, StatusCode::BAD_REQUEST).await;
+    run(
+        codex_audio_request(&api_key, "fresh", model, true),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Only expanded history carries audio. The first 400 must gate B before the next acquire.
+    for id in ["reject-history", "gated-history"] {
+        let mut turn = home_turn(id, false);
+        turn.raw_body = Bytes::from(
+            json!({
+                "model": model, "stream": true, "previous_response_id": "resp_audio_b",
+                "input": "reject historical audio"
+            })
+            .to_string(),
+        );
+        run(turn, StatusCode::BAD_REQUEST).await;
+    }
+    clock.advance_ms(300_001);
+    // Lose response ownership while retaining the live text binding to A.
+    *runner.previous_responses().inner.lock().unwrap() = Default::default();
+    let mut cold = home_turn("cold-b", false);
+    let mut body: Value = serde_json::from_slice(&cold.raw_body).unwrap();
+    body["previous_response_id"] = json!("resp_audio_b");
+    cold.raw_body = Bytes::from(body.to_string());
+    let UnifiedExecutionOutcome::Immediate(rejected) = runner.execute_unified(cold).await.unwrap()
+    else {
+        panic!("unverified response was dispatched");
+    };
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&rejected.body).contains("previous_response_not_found"));
+    for (id, pin, model) in [
+        ("expired", "x-kin-pin-vm", model),
+        ("cached", "x-kin-vm", model),
+        ("other-model", "x-kin-vm", "gpt-5.4"),
+    ] {
+        let mut request = codex_audio_request(&api_key, id, model, true);
+        request.api_key.role = "master".into();
+        request
+            .headers
+            .insert(pin, HeaderValue::from_static("cvm-a"));
+        run(request, StatusCode::BAD_REQUEST).await;
+    }
+    assert_eq!(
+        *hits.lock().unwrap(),
+        [
+            ("a", false),
+            ("a", true),
+            ("b", true),
+            ("b", true),
+            ("a", false),
+            ("b", true),
+            ("b", true),
+            ("a", true),
+            ("a", true)
+        ]
+    );
+    assert!(bans.lock().unwrap().is_empty());
+    // A permanent switch raises the generation even on the next, same-slot text turn.
+    hits.lock().unwrap().clear();
+    let (rebound, _, _) = codex_two_slot_runner(a, b, clock, false);
+    for (id, audio) in [("initial", false), ("switch", true), ("resume", false)] {
+        let mut turn = home_turn(id, audio);
+        let mut body: Value = serde_json::from_slice(&turn.raw_body).unwrap();
+        body["prompt_cache_key"] = json!("audio-home");
+        if id == "resume" {
+            body["previous_response_id"] = json!("resp_uncached_b");
+        }
+        turn.raw_body = Bytes::from(body.to_string());
+        match rebound.execute_unified(turn).await.unwrap() {
+            UnifiedExecutionOutcome::Stream(mut response) if id != "resume" => {
+                assert_eq!(response.status, StatusCode::OK);
+                while response.body_rx.recv().await.is_some() {}
+            }
+            UnifiedExecutionOutcome::Immediate(response) if id == "resume" => {
+                assert_eq!(response.status, StatusCode::BAD_REQUEST);
+                assert!(
+                    String::from_utf8_lossy(&response.body).contains("previous_response_not_found")
+                );
+            }
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        *hits.lock().unwrap(),
+        [("a", false), ("a", true), ("b", true)]
+    );
+    server_a.abort();
+    server_b.abort();
+}
+
+#[tokio::test]
+async fn codex_audio_format_400_stops_and_exhausted_audio_pool_keeps_capability_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let (url, server) = spawn_qa_mock_server(move |_| {
+        let call = count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let message = match call {
+                0 => "Audio input format is not supported by this model.",
+                1 => "Stereo audio input is not supported by this model.",
+                _ => "Audio input is not supported by this model.",
+            };
+            let upstream = json!({"error":{"message":message,"type":"invalid_request_error","param":"input","code":"invalid_value"}});
+            let body = json!({"error":{"code":"upstream_status","type":"api_error", "message":format!("upstream status 400: {upstream}")}});
+            http::Response::builder().status(400).header("x-kin-upstream-sent", "1")
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from(body.to_string()))).unwrap()
+        }
+    }).await;
+    let (runner, api_key, _) = codex_two_slot_runner(
+        url.clone(),
+        url,
+        Arc::new(scheduler_core::SystemClock),
+        true,
+    );
+    for (turn, expected_calls) in [1, 2, 4, 4].into_iter().enumerate() {
+        let request = codex_audio_request(
+            &api_key,
+            &format!("audio-error-{turn}"),
+            "gpt-6.3-astra",
+            true,
+        );
+        let outcome = runner.execute_unified(request).await.unwrap();
+        let UnifiedExecutionOutcome::Immediate(response) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        if turn >= 2 {
+            assert!(
+                String::from_utf8_lossy(&response.body)
+                    .to_ascii_lowercase()
+                    .contains("audio")
+            );
+        }
+    }
+    server.abort();
+}
+
+pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_syncs_headers_and_heals_invalid_blob()
+ {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     type CapturedRequests = Arc<Mutex<Vec<(BTreeMap<String, String>, String)>>>;
     let a_hits = Arc::new(AtomicUsize::new(0));
@@ -2047,123 +2863,8 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
     })
     .await;
 
-    let make_codex_node = |id: &str, tier: u16| BackendNodeConfig {
-        node_key: NodeKey::from(format!("codex_vm:{id}")),
-        node_type: NodeType::CodexVm,
-        node_id: CompactString::from(id),
-        provider: Provider::Openai,
-        protocol: None,
-        owner_id: None,
-        plan_tier: None,
-        weight_tier_mode: WeightTierMode::Manual,
-        weight_tier: tier,
-        auto_weight_tier: None,
-        sub_weight: 10,
-        supported_models: vec![],
-        capacity: NodeCapacityConfig {
-            max_concurrency: 4,
-            ..Default::default()
-        },
-        enabled: true,
-        temp_unschedulable_until_ms: None,
-        temp_unschedulable_reason: None,
-        quota_override: None,
-        model_allowlist: vec![],
-        active_hours_window: None,
-        account_session_key: None,
-        has_spendable_credits: None,
-        codex_credits_expires_at_ms: None,
-        codex_credits_balance: None,
-    };
-    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
-    eng.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep-codex-sw"),
-        role: Role::Leader,
-        config_version: Some(1),
-        config_snapshot: ConfigSnapshot {
-            config_version: 1,
-            nodes: vec![make_codex_node("cvm-a", 10), make_codex_node("cvm-b", 5)],
-            pools: vec![PoolConfig {
-                id: CompactString::const_new("__virtual_codex__"),
-                queue_wait_ms: 0,
-                recovery_wait_ms: 0,
-                members: vec![
-                    PoolMemberConfig {
-                        node_key: CompactString::const_new("codex_vm:cvm-a"),
-                        node_type: NodeType::CodexVm,
-                        node_id: CompactString::const_new("cvm-a"),
-                        enabled: true,
-                        member_role: MemberRole::Active,
-                        weight_tier_override: None,
-                        sub_weight_override: None,
-                        member_order: 1,
-                        prompt_mask_override: None,
-                    },
-                    PoolMemberConfig {
-                        node_key: CompactString::const_new("codex_vm:cvm-b"),
-                        node_type: NodeType::CodexVm,
-                        node_id: CompactString::const_new("cvm-b"),
-                        enabled: true,
-                        member_role: MemberRole::Active,
-                        weight_tier_override: None,
-                        sub_weight_override: None,
-                        member_order: 2,
-                        prompt_mask_override: None,
-                    },
-                ],
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    let fleet = Arc::new(VmFleetStore {
-        routing: json!({ "failover": { "max_account_switches": 3 } }),
-        vms: vec![
-            gateway_store::VmRuntimeRecord {
-                vm_id: CompactString::const_new("cvm-a"),
-                node_key: CompactString::const_new("codex_vm:cvm-a"),
-                dataplane: CompactString::const_new("http_mock"),
-                account_id: Some(CompactString::const_new("acct-codex-a")),
-                proxy_url: Some(url_a.clone()),
-                schedulable: true,
-                ..Default::default()
-            },
-            gateway_store::VmRuntimeRecord {
-                vm_id: CompactString::const_new("cvm-b"),
-                node_key: CompactString::const_new("codex_vm:cvm-b"),
-                dataplane: CompactString::const_new("http_mock"),
-                account_id: Some(CompactString::const_new("acct-codex-b")),
-                proxy_url: Some(url_b.clone()),
-                schedulable: true,
-                ..Default::default()
-            },
-        ],
-    });
-    let gate = Arc::new(RecordingBanGate {
-        bans: Mutex::new(Vec::new()),
-    });
-    let runner = FailoverRunner::new(
-        Arc::clone(&eng),
-        Arc::new(QaTestAuthStore),
-        fleet.clone(),
-        Arc::new(QaTestLogSink),
-        gate.clone(),
-        Arc::new(crate::crag_uds::CragUdsClient::new(
-            std::path::PathBuf::from("/virtual"),
-            fleet.clone(),
-            Arc::new(StubLicense),
-        )),
-        Arc::new(crate::api_direct::ApiDirectClient::new(
-            Duration::from_secs(5),
-        )),
-    );
-    let api_key = ApiKeyAuthRecord {
-        id: CompactString::const_new("ak-codex-sw"),
-        status: CompactString::const_new("active"),
-        ..Default::default()
-    };
+    let (runner, api_key, bans) =
+        codex_two_slot_runner(url_a, url_b, Arc::new(scheduler_core::SystemClock), true);
     let mut hdrs = HeaderMap::new();
     hdrs.insert("session-id", HeaderValue::from_static("sess-codex-sw-1"));
     hdrs.insert("thread-id", HeaderValue::from_static("old-caller-thread"));
@@ -2317,7 +3018,7 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
         "invalid_encrypted_content 1-shot self-heal must strip invalid blob"
     );
     assert!(
-        gate.bans.lock().unwrap().is_empty(),
+        bans.lock().unwrap().is_empty(),
         "invalid_encrypted_content self-heal must not write 10m ban"
     );
 
@@ -3784,23 +4485,48 @@ pub(super) fn resolve_continuing_node_keys_includes_openai_scoped_session_digest
         engine.now_ms(),
     );
 
-    let keys = resolve_continuing_node_keys_for_family(
-        &engine,
-        true,
-        ModelFamily::Openai,
-        "key-alpha",
-        "sess-cross-day-1",
-    );
+    let lookup = |key: &str, sid: &str, parent: Option<&str>| {
+        let mut req = scheduler_proto::AcquireRequest {
+            model_family: ModelFamily::Openai,
+            session_id: sid.into(),
+            session_id_source: parent.map(|_| "subagent".into()),
+            parent_session_id: parent.map(Into::into),
+            ..Default::default()
+        };
+        req.api_key_scope.api_key_id = key.into();
+        resolve_continuing_node_keys_for_family(&engine, true, &req)
+    };
+    let keys = lookup("key-alpha", "sess-cross-day-1", None);
     assert_eq!(keys, vec![CompactString::const_new("codex_vm:cx-1")]);
+    // #4716: after a cold restore only the root's daily entry exists; a Codex child thread
+    // looks it up with the scheduler's key and keeps the Continuing priority.
+    assert_eq!(
+        lookup("key-alpha", "child-thread-key", Some("sess-cross-day-1")),
+        keys
+    );
+    // A child counted alone (its root unknown then) finds its own entry instead.
+    engine.hydrate_daily_session_creations(
+        &[DailySessionCreationDto {
+            platform: CompactString::const_new("openai"),
+            account_key: CompactString::const_new("openai:acct-hash-1"),
+            day_key: CompactString::const_new("2025-10-08"),
+            session_id: DailySessionLedger::session_key(
+                NodeType::CodexVm,
+                "key-alpha",
+                &CompactString::const_new("unlinked-child"),
+            ),
+            vm_id: CompactString::const_new("cx-1"),
+            created_at_ms: engine.now_ms().saturating_sub(3_600_000),
+        }],
+        engine.now_ms(),
+    );
+    assert_eq!(
+        lookup("key-alpha", "unlinked-child", Some("unknown-root")),
+        keys
+    );
 
     // Different API key scope must not match another key's Codex session continuation.
-    let other_key = resolve_continuing_node_keys_for_family(
-        &engine,
-        true,
-        ModelFamily::Openai,
-        "key-beta",
-        "sess-cross-day-1",
-    );
+    let other_key = lookup("key-beta", "sess-cross-day-1", None);
     assert!(other_key.is_empty());
 }
 
@@ -3881,4 +4607,125 @@ pub(super) fn codex_model_mappings_rewrites_aliases_and_protects_catalog_models(
     let err = resolve_codex_inbound_model_mapping("bad-alias", &invalid).unwrap_err();
     assert_eq!(err.status, 400);
     assert_eq!(err.code.as_str(), "codex_model_mapping_invalid");
+}
+
+/// Files uploaded to an API provider are unknown to the gateway. Only Codex accounts refuse
+/// them, so a request that ends up on an API endpoint must keep its reference untouched.
+#[tokio::test]
+async fn unknown_file_ids_still_reach_api_endpoints() {
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::{BootstrapRequest, ConfigSnapshot, Role};
+    struct AllowLicense;
+    impl gateway_risk::CragLicenseVerifier for AllowLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let server_seen = Arc::clone(&seen);
+    let (base_url, server) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&server_seen);
+        async move {
+            use http_body_util::BodyExt;
+            let raw = req.into_body().collect().await.unwrap().to_bytes();
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&raw).unwrap());
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from_static(
+                    br#"{"id":"c1","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+    let snapshot: ConfigSnapshot = serde_json::from_value(json!({
+        "config_version": 1,
+        "nodes": [{
+            "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
+            "provider": "openai", "protocol": "openai", "weight_tier_mode": "manual",
+            "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 4}, "enabled": true
+        }],
+        "pools": [{
+            "id": "__virtual_api__",
+            "members": [{
+                "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
+                "enabled": true, "member_role": "active", "member_order": 1
+            }]
+        }]
+    }))
+    .unwrap();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-file-api".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot,
+        ..Default::default()
+    });
+    let fleet = Arc::new(QaTestFleetStore {
+        routing: json!({}),
+        endpoints: vec![make_qa_endpoint("oai", &base_url, "openai", true)],
+    });
+    let runner = FailoverRunner::new(
+        engine,
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(AllowLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let body = json!({"model": "gpt-5.4", "stream": false, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Summarize the attached report."},
+        {"type": "file", "file": {"file_id": "file-provider-1"}}
+    ]}]});
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "file-api".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(body.to_string()),
+            api_key: ApiKeyAuthRecord {
+                id: "ak-file-api".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({"category": "api"})),
+                allowed_pool_ids: vec!["__virtual_api__".into()],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    server.abort();
+    let UnifiedExecutionOutcome::Immediate(reply) = outcome else {
+        panic!("expected a non-stream reply");
+    };
+    assert_eq!(reply.status.as_u16(), 200, "{:?}", reply.body);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].to_string().contains("file-provider-1"),
+        "{}",
+        seen[0]
+    );
 }

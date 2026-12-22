@@ -26,6 +26,7 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 /// `CpRoutesState`, and `vm2_store::Store`.
 pub struct GatewayOpenAiDegradedWorld {
     pub slots: Arc<SlotPlane>,
+    pub engine: Arc<scheduler_core::SchedulerEngine>,
     pub monitors_shared: MonitorShared,
     pub patch_runtime: Option<Arc<dyn SlotPatchRuntime>>,
     pub cp_routes: Arc<CpRoutesState>,
@@ -40,6 +41,22 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+/// The email and plan of the slot's current account: the runtime row's metadata only when it
+/// belongs to that account, through the same overlay every other reader uses (#4663 review P2-2).
+fn slot_identity(vm: &Value, runtime: Option<&Value>) -> (Option<String>, Option<String>) {
+    let view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(
+        vm,
+        runtime,
+        crate::cp_routes::CpRoutesState::now_ms() as f64,
+    );
+    let codex = view.get("codex").cloned().unwrap_or(Value::Null);
+    let email = str_field(&codex, "email").or_else(|| str_field(&view, "email"));
+    let plan = ["plan_type", "chatgpt_plan_type"]
+        .into_iter()
+        .find_map(|k| str_field(&codex, k));
+    (email, plan)
 }
 
 fn schedule_level_of(v: &Value) -> Option<u8> {
@@ -96,28 +113,9 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                     .get(&id)
                     .await
                     .ok()
-                    .flatten();
-                let email = runtime
-                    .as_ref()
-                    .and_then(|r| r.email.clone())
-                    .or_else(|| {
-                        val.pointer("/codex/email")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| str_field(&val, "email"));
-                let plan_type = runtime
-                    .as_ref()
-                    .and_then(|r| r.plan_type.clone().or_else(|| r.chatgpt_plan_type.clone()))
-                    .or_else(|| {
-                        val.pointer("/codex/plan_type")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
+                    .flatten()
+                    .and_then(|r| serde_json::to_value(r).ok());
+                let (email, plan_type) = slot_identity(&val, runtime.as_ref());
                 let status = str_field(&val, "status").unwrap_or_else(|| "stopped".to_owned());
                 let schedulable = val.get("schedulable") != Some(&Value::Bool(false));
                 let proxy_id = val
@@ -413,6 +411,19 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
         })
     }
 
+    fn get_slot_state<'a>(
+        &'a self,
+        vm_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<PluginSlotStateRecord>, String>> {
+        Box::pin(async move {
+            self.store
+                .plugins()
+                .get_slot_state(PLUGIN_ID, vm_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
     fn save_slot_state<'a>(
         &'a self,
         rec: &'a PluginSlotStateRecord,
@@ -425,6 +436,29 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                 .await
                 .map_err(|e| e.to_string())?;
             committed.publish(self.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn set_degraded_restricted<'a>(
+        &'a self,
+        vm_id: &'a str,
+        restricted: bool,
+        _reason: Option<&'a str>,
+    ) -> BoxFut<'a, Result<(), String>> {
+        let node_key = compact_str::CompactString::from(format!("codex_vm:{vm_id}"));
+        let engine = Arc::clone(&self.engine);
+        let on_resync = Arc::clone(&self.on_resync);
+        Box::pin(async move {
+            engine.update_telemetry(scheduler_proto::TelemetryBatchRequest {
+                source: scheduler_proto::TelemetrySource::Full,
+                nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                    node_key,
+                    openai_degraded_restricted: Some(restricted),
+                    ..Default::default()
+                }],
+            });
+            on_resync("plugin_openai_degraded_restrict");
             Ok(())
         })
     }
@@ -535,6 +569,25 @@ impl PluginRuntime for GatewayPlugins {
             "results": out.results,
         }))
     }
+
+    async fn recover_plugin_slot(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        if id != PLUGIN_ID {
+            return Err(PluginApiError::not_found(
+                "plugin_not_found",
+                format!("未知插件: {id}"),
+            ));
+        }
+        let vm_id = body
+            .get("vm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PluginApiError::bad_request("invalid_vm_id", "缺少 vm_id"))?;
+        self.openai_degraded
+            .recover_slot(vm_id)
+            .await
+            .map_err(map_err)
+    }
 }
 
 /// Late-bound plugin runtime holder attached to `PanelState` before monitors are constructed.
@@ -590,6 +643,13 @@ impl PluginRuntime for LatePlugins {
             .run_plugin(id, body)
             .await
     }
+
+    async fn recover_plugin_slot(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        self.get()
+            .ok_or_else(plugins_not_ready)?
+            .recover_plugin_slot(id, body)
+            .await
+    }
 }
 
 /// Register the Leader-only scheduled job for built-in plugins on [`JobRunner`].
@@ -609,4 +669,35 @@ pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
             }
         }),
     );
+}
+
+#[cfg(test)]
+mod slot_identity_tests {
+    use super::*;
+
+    /// #4663 review P2-2: after a switch to A the row still holds B's email and plan; the plugin
+    /// must not report them for A. The row of the current account is used as before.
+    #[test]
+    fn plugin_identity_follows_the_current_account() {
+        let vm = |id: &str| {
+            json!({"id": "vm-test", "platform": "openai", "status": "running",
+            "codex": {"chatgpt_account_id": id}})
+        };
+        let b_key = vm2_schedcfg::codex::codex_chatgpt_account_session_key(&vm("fake-b"));
+        let row = json!({
+            "vm_id": "vm-test", "chatgpt_account_id": "fake-b",
+            "email": "fake-b@example.invalid", "plan_type": "fake-plan",
+            "extra": {"codex_quota_account": b_key, "codex_primary_used_percent": 30,
+                      "codex_primary_window_minutes": 300},
+            "updated_at": "2027-01-15T08:00:00.000Z"
+        });
+        assert_eq!(slot_identity(&vm("fake-a"), Some(&row)), (None, None));
+        assert_eq!(
+            slot_identity(&vm("fake-b"), Some(&row)),
+            (
+                Some("fake-b@example.invalid".to_owned()),
+                Some("fake-plan".to_owned())
+            )
+        );
+    }
 }

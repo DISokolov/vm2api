@@ -33,6 +33,7 @@ SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
 TARGET_VERSION=""
 CRAG_TARGET_VERSION=""
+DEFAULT_CLAUDE_CODE_VERSION="2.1.354"
 ASSUME_YES=0
 NO_START=0
 SYNC_WRAP=1
@@ -147,7 +148,7 @@ usage() {
 用法: $(basename "$0") [命令] [选项]
 
 命令:
-  install              安装到 ${INSTALL_DIR}（amd64 自动获取 CRAG 和 Gemini）
+  install              安装到 ${INSTALL_DIR}（自动获取本机 CRAG，amd64 另含 Gemini）
   upgrade | update     升级控制面和 CRAG，准备缺失的 Gemini（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
   crag-os-sync         校验并下发 crag-debian13 KVM OS 资产（share/os/crag-debian13）
@@ -969,7 +970,7 @@ fetch_file() {
 # 镜像安装：只落部署文件，不 clone 仓库，不在本机构建。
 fetch_release_files() {
   local tag="$1"
-  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/legacy/scripts"
+  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/legacy/scripts" "${INSTALL_DIR}/config"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
     fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml.upstream"
@@ -1000,6 +1001,7 @@ fetch_release_files() {
     fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
   fi
   fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
+  fetch_file "$tag" config/claude-code-spec.json "${INSTALL_DIR}/config/claude-code-spec.json" 1
   fetch_file "$tag" scripts/fetch-payload.mjs "${INSTALL_DIR}/scripts/fetch-payload.mjs" 1
   chmod +x "${INSTALL_DIR}/deploy/install.sh" "${INSTALL_DIR}/deploy/install-pg.sh" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 2>/dev/null || true
   if [ "$HOST_ARCH" = arm64 ]; then
@@ -2115,7 +2117,7 @@ prepare_arch_env() {
   ensure_compose_file_includes "docker-compose.override.yml"
 }
 
-# ARM64 槽位是 linux/amd64 镜像，宿主需要固定版本的 qemu-x86_64 binfmt handler。
+# 兼容旧版辅助程序及非 CRAG 槽位。
 prepare_arm64_host() {
   local script="${INSTALL_DIR}/deploy/prepare-arm64.py"
   if [ "$HOST_ARCH" != arm64 ] || [ "$NO_START" = 1 ]; then
@@ -2125,7 +2127,7 @@ prepare_arm64_host() {
     err "ARM64 需要 python3 来准备 QEMU：apt-get install -y python3"
     exit 1
   fi
-  info "ARM64：准备 x86_64 QEMU handler（槽位镜像为 linux/amd64）"
+  info "ARM64：为 amd64 兼容组件准备 x86_64 QEMU handler"
   if ! python3 "$script" || ! python3 "$script" --check; then
     err "QEMU 准备失败，按上方提示处理，详见 docs/ARM64.md"
     exit 1
@@ -2894,6 +2896,77 @@ cmd_sync_crag_os() {
   sync_crag_debian13_os
 }
 
+read_spec_claude_version() {
+  local file="$1"
+  [ -f "$file" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    ver = str(data.get("claude_version") or "").strip()
+    if ver:
+        print(ver)
+except Exception:
+    sys.exit(1)
+' "$file" 2>/dev/null
+    return $?
+  fi
+  grep -m1 -oE '"claude_version"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+[^"]*"' "$file" 2>/dev/null \
+    | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)"/\1/'
+}
+
+# Keep Tier-2 share/crag/kernels/v2/protocol-spec.json aligned with the release's
+# config/claude-code-spec.json (monotonic: upgrades stale <= release specs such as
+# 2.1.348 -> 2.1.354, while preserving any strictly newer cloud-pushed spec).
+sync_crag_protocol_spec() {
+  local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
+  local src_ver="" dst_ver="" tmp_dest=""
+  if [ -f "${INSTALL_DIR}/config/claude-code-spec.json" ]; then
+    src="${INSTALL_DIR}/config/claude-code-spec.json"
+  elif [ -f "${INSTALL_DIR}/src/config/claude-code-spec.json" ]; then
+    src="${INSTALL_DIR}/src/config/claude-code-spec.json"
+  elif [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+    tmp_src="$(mktemp "${INSTALL_DIR}/.claude-code-spec.XXXXXX")" || return 0
+    if docker exec "$SERVICE_NAME" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
+      && [ -s "$tmp_src" ]; then
+      src="$tmp_src"
+    else
+      rm -f "$tmp_src"
+      return 0
+    fi
+  else
+    return 0
+  fi
+
+  src_ver="$(read_spec_claude_version "$src" || true)"
+  if [ -z "$src_ver" ]; then
+    [ -n "$tmp_src" ] && rm -f "$tmp_src"
+    return 0
+  fi
+
+  if [ -f "$dest" ]; then
+    dst_ver="$(read_spec_claude_version "$dest" || true)"
+    if [ -n "$dst_ver" ] && ! semver_ge "$src_ver" "$dst_ver"; then
+      [ -n "$tmp_src" ] && rm -f "$tmp_src"
+      return 0
+    fi
+    if cmp -s "$src" "$dest"; then
+      [ -n "$tmp_src" ] && rm -f "$tmp_src"
+      return 0
+    fi
+  fi
+
+  mkdir -p "$(dirname "$dest")"
+  tmp_dest="$(mktemp "${dest}.XXXXXX")" || { [ -n "$tmp_src" ] && rm -f "$tmp_src"; return 1; }
+  cp "$src" "$tmp_dest"
+  chmod 644 "$tmp_dest"
+  mv -f "$tmp_dest" "$dest"
+  [ -n "$tmp_src" ] && rm -f "$tmp_src"
+  ok "Claude Code 协议基线已对齐 ${src_ver} (${dest})"
+}
+
 cmd_update_crag() {
   need_root
   if [ "$NO_START" = 1 ]; then
@@ -2906,18 +2979,24 @@ cmd_update_crag() {
       docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
       update_script=/opt/vm2api/scripts/update-crag.mjs
     fi
-    docker exec "$SERVICE_NAME" node "$update_script" /opt/vm2api "$CRAG_TARGET_VERSION"
+    docker exec "$SERVICE_NAME" node "$update_script" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
+    sync_crag_protocol_spec
     return
   fi
   local host_update_script="${INSTALL_DIR}/legacy/scripts/update-crag.mjs"
   [ -f "$host_update_script" ] || host_update_script="${INSTALL_DIR}/scripts/update-crag.mjs"
-  node "$host_update_script" "$INSTALL_DIR" "$CRAG_TARGET_VERSION"
+  node "$host_update_script" "$INSTALL_DIR" "$CRAG_TARGET_VERSION" || return $?
+  sync_crag_protocol_spec
 }
 
 update_default_crag() {
-  if [ "$HOST_ARCH" != amd64 ]; then
-    warn "CRAG 当前仅支持 amd64，已跳过 ${HOST_ARCH} 的 CRAG 自动获取"
-    return 0
+  if [ "$HOST_ARCH" = arm64 ]; then
+    if [ -z "$CRAG_TARGET_VERSION" ] && ! grep -Fq 'crag-v2-licensed-arm64.tar.gz' "${INSTALL_DIR}/deploy/payload.json" 2>/dev/null; then
+      warn "当前版本缺少 crag-v2-licensed-arm64.tar.gz，请在「内核」页选择提供 Linux ARM64 原生包的 CRAG 版本"
+      return 0
+    fi
+    cmd_update_crag
+    return
   fi
   refresh_kvm_runner_images
   # The ~338 MB OS image is optional for the control plane: a failed download must not turn an
@@ -2926,7 +3005,10 @@ update_default_crag() {
   # still reports the failure.
   sync_crag_debian13_os ||
     warn "crag-debian13 OS 资产同步失败：在同步完成前 KVM 槽位无法启动，请稍后运行 install.sh crag-os-sync 重试"
-  info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（保留槽位内核选择）"
+  local aligned_cc
+  aligned_cc="$(read_spec_claude_version "${INSTALL_DIR}/config/claude-code-spec.json" || true)"
+  aligned_cc="${aligned_cc:-$DEFAULT_CLAUDE_CODE_VERSION}"
+  info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（对齐 Claude Code ${aligned_cc}，保留槽位内核选择）"
   cmd_update_crag
 }
 
@@ -3385,6 +3467,11 @@ cmd_status() {
   fi
   if [ -f "${INSTALL_DIR}/.env" ] && [ -n "$(env_get VM2API_DB_DRIVER)" ]; then
     echo "数据库:  $(env_get VM2API_DB_DRIVER)"
+  fi
+  local cc_spec_ver=""
+  cc_spec_ver="$(read_spec_claude_version "${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json" || read_spec_claude_version "${INSTALL_DIR}/config/claude-code-spec.json" || true)"
+  if [ -n "$cc_spec_ver" ]; then
+    echo "Claude:  ${cc_spec_ver}"
   fi
   if command -v docker >/dev/null 2>&1; then
     docker ps --filter "name=${SERVICE_NAME}" --format '容器:    {{.Names}}  {{.Status}}' || true

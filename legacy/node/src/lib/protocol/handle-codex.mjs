@@ -81,9 +81,15 @@ import {
   makeProxyFetch,
   refreshCodexAccessToken,
 } from './codex-models.mjs'
-import { classifyCodexFailure, codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
+import {
+  CODEX_AUDIO_UNSUPPORTED,
+  classifyCodexFailure,
+  codexSlotAllowsModel,
+  isCodexFailoverError,
+} from '../pool/codex-slot-pool.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
@@ -207,6 +213,26 @@ function codexKernelHeaders(reqHeaders = {}, body = {}, session = null) {
         : `model=${model}`
   }
   return headers
+}
+
+// A borrowed slot can own a response without owning the session's sticky pin.
+const codexResponseOwners = new BoundedLruCache(2048)
+const responseOwnerTtlMs = 30 * 60_000
+
+function responseOwnerKey(projectRoot, id) {
+  const digest = crypto
+    .createHash('sha256')
+    .update(JSON.stringify([projectRoot, id]))
+    .digest('hex')
+  return `sched:codex-response:${digest}`
+}
+
+async function lookupResponseOwner(projectRoot, id) {
+  const key = responseOwnerKey(projectRoot, id)
+  const local = codexResponseOwners.get(key)
+  if (local.hit) return local.value
+  const cache = getCacheRuntime()?.stateClient
+  if (cache?.hasRedis) return (await cache.get(key)).value
 }
 
 function sessionFrom(req, body) {
@@ -546,7 +572,13 @@ function buildCodexFailureReport(result, opts = {}) {
   const httpStatus = Number(result?.status) || 0
   const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
   const msg = String(result?.body?.error?.message || result?.error || '').trim()
-  const cls = classifyCodexFailure(result, opts)
+  const cls = opts.classification ?? classifyCodexFailure(result, opts)
+  const signature =
+    cls?.reason === CODEX_AUDIO_UNSUPPORTED
+      ? CODEX_AUDIO_UNSUPPORTED
+      : code === CODEX_AUDIO_UNSUPPORTED
+        ? 'invalid_request'
+        : code
   const errorClass =
     cls?.errorClass ||
     classifyErrorClass({
@@ -560,7 +592,7 @@ function buildCodexFailureReport(result, opts = {}) {
   return {
     http_status: httpStatus,
     error_class: errorClass,
-    ...(code ? { error_signature: code.slice(0, 128) } : {}),
+    ...(signature ? { error_signature: signature.slice(0, 128) } : {}),
     ...(msg ? { error_message: msg.slice(0, 300) } : {}),
     ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
   }
@@ -764,9 +796,11 @@ function resolveCodexAccountIdentity(projectRoot, vm, slotRegistry = null) {
   if (!vm?.id) return { accountId: null, usageAccountId: null, email: null, chatgptAccountId: null, slotCode: null }
   const rtRow = getActiveCodexRuntimeStore()?.get?.(vm.id) || null
   const cred = searchCredentials(projectRoot, vm)
-  const chatgptAccountId =
-    String(rtRow?.chatgpt_account_id || vm.codex?.chatgpt_account_id || vm.org_uuid || cred?.accountId || '').trim() ||
-    null
+  const workspaceId =
+    [rtRow?.chatgpt_account_id, vm.codex?.chatgpt_account_id, cred?.accountId]
+      .map((id) => String(id ?? '').trim())
+      .find(Boolean) || null
+  const chatgptAccountId = workspaceId || String(vm.org_uuid || '').trim() || null
   let slotIdent = null
   if (slotRegistry) {
     try {
@@ -788,6 +822,7 @@ function resolveCodexAccountIdentity(projectRoot, vm, slotRegistry = null) {
   const accountId = email || chatgptAccountId || vm.id
   return {
     accountId,
+    workspaceId,
     usageAccountId,
     email,
     chatgptAccountId,
@@ -1077,10 +1112,63 @@ export async function handleCodexProtocol({
     resolvedSessionIdSource === 'derived_first_turn' ||
     resolvedSessionIdSource === 'derived_multi_turn' ||
     resolvedSessionIdSource === 'derived_digest'
-  const hasPreviousResponseId = Boolean(
-    body?.previous_response_id || inboundSession.previous_response_id || req?._responsesWsReplay?.previous_response_id,
-  )
+  const rawPreviousId = inboundSession.previous_response_id || body?.previous_response_id
+  const previousId = rawPreviousId || req?._responsesWsReplay?.previous_response_id
+  const hasPreviousResponseId = Boolean(previousId)
+  const keyScopeId = JSON.stringify([req.apiKeyKind, req.apiKeyRecord?.id])
+  const responseOwner = previousId && (await lookupResponseOwner(projectRoot, previousId))
+  const ownerNode = responseOwner && formatNodeKey('codex_vm', responseOwner.vmId)
+  const rejectContinuation = () => {
+    stats.errors++
+    logBag.error_code = hasPreviousResponseId ? 'previous_response_not_found' : 'state_reference_invalid'
+    logBag.final_state = 'failed'
+    return json(res, 400, {
+      error: {
+        type: 'invalid_request_error',
+        code: logBag.error_code,
+        message: 'Cannot resume the conversation on this slot.',
+      },
+    })
+  }
+  // Only an explicitly single-slot route can pass an unknown raw ID upstream.
+  // Session affinity can still point to A after a turn borrowed B.
+  const singleSlot = preCheck.pin
+    ? formatNodeKey('codex_vm', preCheck.pin)
+    : resolvedAllowedNodeKeys?.length === 1 && resolvedAllowedNodeKeys[0]
+  if (
+    (hasPreviousResponseId && !responseOwner && !(rawPreviousId && singleSlot)) ||
+    (responseOwner &&
+      (responseOwner.keyScopeId !== keyScopeId || (preCheck.pin && preCheck.pin !== responseOwner.vmId))) ||
+    (ownerNode && resolvedAllowedNodeKeys && !resolvedAllowedNodeKeys.includes(ownerNode))
+  ) {
+    return rejectContinuation()
+  }
   const gateDerivedCodexSessions = codex?.gate_derived_sessions === true
+  const input = Array.isArray(converted.body?.input) ? converted.body.input : []
+  const isAudio = (part) => part?.type === 'input_audio' || part?.type === 'audio_url'
+  const currentAudio = input.some(
+    (item) =>
+      isAudio(item) ||
+      ((!item?.type || item.type === 'message') && Array.isArray(item?.content) && item.content.some(isAudio)),
+  )
+  const inputAudio = currentAudio || responseOwner?.inputAudio === true
+  const boundFile = (part) =>
+    part?.file_id ||
+    part?.input_audio?.file_id ||
+    part?.file?.file_id ||
+    [part?.audio_url, part?.image_url, part?.file_url].some(
+      (url) => typeof url === 'string' && url.startsWith('sediment://'),
+    )
+  const boundAudio =
+    currentAudio &&
+    (hasPreviousResponseId ||
+      Boolean(effectiveIdentity?.parentSessionId) ||
+      input.some(
+        (item) =>
+          (typeof item?.type === 'string' && item.type.endsWith('_call_output')) ||
+          boundFile(item) ||
+          (Array.isArray(item?.content) && item.content.some(boundFile)),
+      ))
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
@@ -1089,9 +1177,12 @@ export async function handleCodexProtocol({
     apiKeyKind: req.apiKeyKind || null,
     poolAccess: effectivePoolAccess,
     ownerScope: preCheck.owner,
-    allowedNodeKeys: resolvedAllowedNodeKeys,
+    allowedNodeKeys: ownerNode ? [ownerNode] : resolvedAllowedNodeKeys,
+    codexResponseNode: ownerNode,
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
+    inputAudio,
+    isToolContinuation: boundAudio || hasPreviousResponseId,
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
@@ -1114,6 +1205,7 @@ export async function handleCodexProtocol({
   logBag.scheduler_session_id = baseAcquireParams.sessionId
 
   const excludedNodeKeys = new Set()
+  const modelGatedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
   const codexTimingAttempts = []
   const failoverBudget = codexFailoverBudget(routing)
@@ -1137,6 +1229,7 @@ export async function handleCodexProtocol({
   let switches = 0
   let counted = false
   let compatibleTools = null
+  let lastAudioRejection = false
 
   const releaseLocalInFlightNow = () => {
     const fn = releaseLocalInFlight
@@ -1174,6 +1267,23 @@ export async function handleCodexProtocol({
         logBag.final_state = 'cancelled'
         return
       }
+      if (
+        inputAudio &&
+        !err.explain?.order?.length &&
+        err.explain?.excluded?.some((e) => e.detail === CODEX_AUDIO_UNSUPPORTED)
+      ) {
+        stats.errors++
+        logBag.error_code = CODEX_AUDIO_UNSUPPORTED
+        logBag.final_state = 'failed'
+        return json(res, 400, {
+          error: {
+            type: 'invalid_request_error',
+            code: 'invalid_value',
+            param: 'input',
+            message: 'No available slot supports audio input for this model.',
+          },
+        })
+      }
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
 
@@ -1181,13 +1291,28 @@ export async function handleCodexProtocol({
     activeVmId = String(acquired.selected_node?.node_id || '')
     activeStoodIn = acquired.stood_in === true
     activeResetGeneration = Number(acquired.reset_generation) || 0
-    const priorNodeKey = String(acquired.prior_node_key || '').trim()
+    const priorNodeKey = String(acquired.prior_node_key || acquired.parent_node_key || '').trim()
     const selectedNodeKey = activeVmId ? formatNodeKey('codex_vm', activeVmId) : ''
     activeSlotSwitched = Boolean(
       activeStoodIn ||
         acquired.sticky_rebound === true ||
         (priorNodeKey && selectedNodeKey && priorNodeKey !== selectedNodeKey),
     )
+    const unsafeRawId =
+      rawPreviousId &&
+      !responseOwner &&
+      (singleSlot !== selectedNodeKey ||
+        activeSlotSwitched ||
+        activeResetGeneration > 0 ||
+        acquired.sticky_generation > 1)
+    if (
+      (ownerNode && selectedNodeKey !== ownerNode) ||
+      unsafeRawId ||
+      (!ownerNode && boundAudio && activeSlotSwitched)
+    ) {
+      await releaseActiveLeaseNow({ outcome: 'aborted' })
+      return rejectContinuation()
+    }
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
@@ -1197,9 +1322,17 @@ export async function handleCodexProtocol({
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         return { ok: false, aborted: true }
       }
-      excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
+      const failedNodeKey = formatNodeKey('codex_vm', failedVmId)
+      excludedNodeKeys.add(failedNodeKey)
+      if (failureReport.error_signature === CODEX_AUDIO_UNSUPPORTED) modelGatedNodeKeys.add(failedNodeKey)
       switches += 1
-      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
+      if (
+        switches > failoverBudget.maxSwitches ||
+        attempts >= failoverBudget.maxAttempts ||
+        preCheck.pin ||
+        boundAudio ||
+        hasPreviousResponseId
+      ) {
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
           http_status: failureReport.http_status || undefined,
@@ -1220,11 +1353,14 @@ export async function handleCodexProtocol({
               ...baseAcquireParams,
               attemptNo: attempts + 1,
               excludeNodes: [...excludedNodeKeys],
+              modelGatedNodeKeys: [...modelGatedNodeKeys],
             },
           },
           { signal: gone.signal },
         )
-        recordCodexAttemptError(effectiveLifecycleTracker, failedVmId, failureReport?.http_status || 0)
+        if (failureReport.error_signature !== CODEX_AUDIO_UNSUPPORTED) {
+          recordCodexAttemptError(effectiveLifecycleTracker, failedVmId, failureReport?.http_status || 0)
+        }
         activeLeaseId = switched.lease_id
         if (gone.signal.aborted) {
           await releaseActiveLeaseNow({ outcome: 'aborted' })
@@ -1350,6 +1486,32 @@ export async function handleCodexProtocol({
 
       hops += 1
       const codexIdent = resolveCodexAccountIdentity(projectRoot, vm, effectiveSlotRegistry)
+      // A log label (email or VM ID) cannot establish workspace ownership.
+      const principal = codexIdent.workspaceId
+        ? crypto.createHash('sha256').update(`workspace:${codexIdent.workspaceId}`).digest('hex')
+        : null
+      const latestOwner = previousId && codexResponseOwners.get(responseOwnerKey(projectRoot, previousId)).value
+      const owner = latestOwner || responseOwner
+      if (
+        owner &&
+        (!principal ||
+          owner.keyScopeId !== keyScopeId ||
+          owner.vmId !== vm.id ||
+          owner.principal !== principal ||
+          (owner.inputAudio && !inputAudio))
+      ) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        return rejectContinuation()
+      }
+      const rememberOwner = async (id) => {
+        if (protocol === 'openai.responses' && typeof id === 'string' && id.length > 0 && id.length <= 256) {
+          const key = responseOwnerKey(projectRoot, id)
+          const metadata = { vmId: vm.id, keyScopeId, principal, inputAudio }
+          codexResponseOwners.set(key, metadata, responseOwnerTtlMs)
+          const cache = getCacheRuntime()?.stateClient
+          if (cache?.hasRedis) await cache.set(key, metadata, { ttlMs: responseOwnerTtlMs })
+        }
+      }
       logBag.vm_id = vm.id
       logBag.account_id = codexIdent.accountId
       logBag.final_account_id = codexIdent.accountId
@@ -1357,17 +1519,6 @@ export async function handleCodexProtocol({
       logBag.usage_account_id = codexIdent.usageAccountId
       if (codexIdent.email) logBag.email = codexIdent.email
       const liveRequestId = res?._kinRequestId || req?._kinRequestId || null
-      emitCodexLivePhase({
-        requestLog: effectiveRequestLog,
-        requestId: liveRequestId,
-        patch: {
-          phase: attempts > 1 ? 'retrying' : 'upstream',
-          attempt_count: logBag.attempt_count,
-          vm_id: vm.id,
-          account_id: codexIdent.accountId,
-          ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
-        },
-      })
       const chunks = []
       const nameSseEvent = createResponsesSseEventNamer()
       let responseServiceTier = null
@@ -1397,9 +1548,22 @@ export async function handleCodexProtocol({
             })
       const session = {
         session_id: outboundSessionId,
-        previous_response_id: inboundSession.previous_response_id,
+        previous_response_id: rawPreviousId || null,
       }
       logBag.outbound_session_id = sessionIdForLog(outboundSessionId)
+      emitCodexLivePhase({
+        requestLog: effectiveRequestLog,
+        requestId: liveRequestId,
+        patch: {
+          phase: attempts > 1 ? 'retrying' : 'upstream',
+          attempt_count: logBag.attempt_count,
+          vm_id: vm.id,
+          account_id: codexIdent.accountId,
+          session_id: logBag.session_id,
+          outbound_session_id: logBag.outbound_session_id,
+          ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
+        },
+      })
       // OpenAI / Codex nodes strictly enforce passthrough (zero Anthropic prompt injection).
       let outboundBody = applyCodexRebuildBody(
         { ...converted.body, ...(compatibleTools && { tools: compatibleTools }), stream: true },
@@ -1465,8 +1629,8 @@ export async function handleCodexProtocol({
             }
           }
         : undefined
-      const wsReplay =
-        req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
+      // WS already expanded the connection history. Only pass an upstream replay hint to its owner.
+      const wsReplay = isResponsesWs && responseOwner ? req._responsesWsReplay : undefined
       const recordTimingAttempt = (attemptResult, startedAt) => {
         if (routing.notify?.enabled === true && routing.notify.events?.account_upstream_error_burst === true) {
           recordCodexOverloadAttempt(attemptsRepo, attemptResult, {
@@ -1558,6 +1722,14 @@ export async function handleCodexProtocol({
               })
             }
             if (conversionError) return
+            if (
+              line.startsWith('data:') &&
+              (line.includes('response.completed') || line.includes('response.incomplete'))
+            ) {
+              const event = parseJson(line.slice(5))
+              if (event?.type === 'response.completed' || event?.type === 'response.incomplete')
+                await rememberOwner(event.response?.id)
+            }
             const tier = serviceTierFromSseLine(line)
             if (tier) responseServiceTier = tier
             const seen = usageFromSseLine(line)
@@ -1630,6 +1802,14 @@ export async function handleCodexProtocol({
         return { result, policyRefusal }
       }
 
+      if (lastAudioRejection && res.headersSent) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        logBag.error_code = CODEX_AUDIO_UNSUPPORTED
+        logBag.final_state = 'incomplete'
+        stats.errors++
+        return res.end()
+      }
+      lastAudioRejection = false
       let { result, policyRefusal } = await runAttempt()
       // ABI 2 shared kernel is the sole credential writer and already performed
       // 3-step 401 recovery internally. Surface `401 reauth_required` as grantDead
@@ -1738,6 +1918,7 @@ export async function handleCodexProtocol({
       const delivered = !policyRefusal && !conversionError && result?.ok
 
       if (delivered) {
+        await rememberOwner(result.body?.response?.id || result.body?.id)
         const serviceTier = normalizeServiceTier(outboundBody.service_tier)
         logBag.upstream_service_tier = responseServiceTier
         const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)
@@ -1796,7 +1977,7 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      const failureCls = policyRefusal ? null : classifyCodexFailure(result)
+      const failureCls = policyRefusal ? null : classifyCodexFailure(result, { inputAudio })
       if (failureCls?.grantDead || failureCls?.organizationDisabled) {
         persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt, {
           lifecycleTracker: effectiveLifecycleTracker,
@@ -1831,9 +2012,10 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      const failureReport = buildCodexFailureReport(result)
+      const failureReport = buildCodexFailureReport(result, { classification: failureCls })
+      lastAudioRejection = failureCls?.reason === CODEX_AUDIO_UNSUPPORTED
       if (res.headersSent || hopEmitted) {
-        if (!gone.signal.aborted) recordFinal400?.(result)
+        if (!lastAudioRejection && !gone.signal.aborted) recordFinal400?.(result)
         if (gone.signal.aborted || isClientCancelledResult(result)) {
           await releaseActiveLeaseNow({ outcome: 'aborted' })
         } else {
@@ -1854,7 +2036,12 @@ export async function handleCodexProtocol({
         return json(res, result?.status >= 400 ? result.status : 502, result?.body)
       }
 
-      if (!policyRefusal && failureCls?.failoverable && upstreamSentOf(result) !== 'unknown') {
+      if (
+        !policyRefusal &&
+        failureCls?.failoverable &&
+        upstreamSentOf(result) !== 'unknown' &&
+        (!lastAudioRejection || (!activeCommitted && !result.committed))
+      ) {
         const sw = await switchCodexNode(failureReport)
         if (sw.ok) continue
         if (sw.aborted) {
@@ -1886,7 +2073,7 @@ export async function handleCodexProtocol({
     gone.settle()
   }
 
-  if (last && !last.ok && !gone.signal.aborted) recordFinal400?.(last)
+  if (last && !last.ok && !gone.signal.aborted && !lastAudioRejection) recordFinal400?.(last)
   stats.errors++
   const errFields = last ? extractErrorLogFields(last) : null
   const sub503 =

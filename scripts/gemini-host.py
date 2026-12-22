@@ -12,6 +12,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 import ipaddress
 import json
+import mmap
 import os
 from pathlib import Path
 import pty
@@ -2555,6 +2556,7 @@ def _safe_error_action_url(value):
         return None
     if (
         not parts.path
+        or parts.path.lower().startswith("/o/oauth2/")
         or not _SAFE_ACTION_PATH_RE.fullmatch(parts.path)
         or "//" in parts.path
         or "\\" in parts.path
@@ -2568,6 +2570,17 @@ def _safe_error_action_url(value):
     if not _validate_google_action_query(parts.query, 0):
         return None
     return candidate
+
+
+def _action_url_fields(value):
+    safe = _safe_error_action_url(value)
+    if not safe:
+        return {}
+    if safe.startswith("https://accounts.google.com/"):
+        return {"validation_url": safe}
+    if safe.startswith("https://support.google.com/") or safe.startswith("https://forms.gle/"):
+        return {"appeal_url": safe}
+    return {}
 
 
 def _normalize_error_reason(value):
@@ -2754,7 +2767,9 @@ def _onboarding_account_failure(account):
             "validation_url": url,
             "appeal_url": account.get("appeal_url"),
         }
-    if state not in ("ok", "partial"):
+    if state not in ("ok", "partial") or (
+        state == "partial" and not account.get("project_id") and account.get("error_code")
+    ):
         code = account.get("error_code")
         return {
             "ok": False,
@@ -3399,6 +3414,71 @@ def env_computer_platform(env_or_profile):
     return None
 
 
+_AGY_BUILD_CACHE = {}
+_AGY_BUILD_CACHE_LOCK = threading.Lock()
+_AGY_BUILD_CL_RE = re.compile(rb"google_src/files/(\d{6,12})/depot")
+
+
+def agy_build(agy_path):
+    """(version, cl) of an installed agy ELF: `agy --version` and the source changelist the
+    binary embeds. Either is None when it cannot be read; cached per file identity."""
+    if agy_path is None:
+        return None, None
+    agy_path = Path(agy_path)
+    try:
+        info = os.stat(agy_path, follow_symlinks=False)
+    except OSError:
+        return None, None
+    stat_key = (
+        str(agy_path),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_ctime_ns,
+        info.st_mtime_ns,
+    )
+    with _AGY_BUILD_CACHE_LOCK:
+        if stat_key in _AGY_BUILD_CACHE:
+            return _AGY_BUILD_CACHE[stat_key]
+    version = cl = None
+    if os.access(agy_path, os.X_OK):
+        try:
+            with agy_path.open("rb") as fh:
+                is_elf = fh.read(4) == b"\x7fELF"
+            if is_elf:
+                res = subprocess.run(
+                    [str(agy_path), "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+                )
+                if res.returncode == 0:
+                    raw = (res.stdout or "").strip().splitlines()
+                    cand = raw[0].strip() if raw else ""
+                    if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
+                        version = cand
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # ValueError covers undecodable --version output: no version, the pair falls back.
+            version = None
+        try:
+            with agy_path.open("rb") as fh:
+                is_elf = fh.read(4) == b"\x7fELF"
+                if is_elf:
+                    with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                        found = {m.group(1) for m in _AGY_BUILD_CL_RE.finditer(data)}
+                    # Only a single, unambiguous changelist identifies the build.
+                    if len(found) == 1:
+                        cl = found.pop().decode("ascii")
+        except (OSError, ValueError):
+            cl = None
+    with _AGY_BUILD_CACHE_LOCK:
+        if len(_AGY_BUILD_CACHE) >= 8:
+            _AGY_BUILD_CACHE.clear()
+        _AGY_BUILD_CACHE[stat_key] = (version, cl)
+    return version, cl
+
+
 def read_account(
     uid,
     proxy_url,
@@ -3412,11 +3492,26 @@ def read_account(
     skew_seconds=None,
     force=False,
     platform=None,
+    model=None,
+    project_id=None,
+    stage=None,
 ):
     payload = {"proxy_url": proxy_url, "api_key": api_key, "oauth_token": oauth_token}
+    if method == "oauth":
+        # Profile logins check eligibility as the installed AGY does (its version and cl).
+        version, cl = agy_build(agy_path)
+        if version and cl:
+            payload["agy_cli"] = {"version": version, "cl": cl}
+        if stage == "init":
+            # Only the onboarding init step activates a new login the way AGY does.
+            payload["stage"] = stage
     if isinstance(platform, str) and platform.strip():
         payload["platform"] = platform.strip().lower()
-    if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth-token-refresh"):
+    if isinstance(model, str) and model.strip():
+        payload["model"] = model.strip()
+    if isinstance(project_id, str) and project_id.strip():
+        payload["project_id"] = project_id.strip()
+    if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth-token-refresh", "oauth-validation-url"):
         oauth_clients = _resolve_host_oauth_clients(agy_path=agy_path)
         if oauth_clients:
             payload["oauth_clients"] = oauth_clients
@@ -5854,10 +5949,18 @@ class NativeAgy(Agy):
             self, final=terminal, include_advisory=terminal
         )
         if diagnostic is not None:
+            diag_url = _safe_error_action_url(
+                native_module().poll_diagnostic_url(
+                    getattr(self, "native_diagnostic", None), final=terminal
+                )
+            )
             return {
                 "state": "failed",
                 "text": "",
-                "error": {"code": diagnostic},
+                "error": {
+                    "code": diagnostic,
+                    **_action_url_fields(diag_url),
+                },
             }
         if result["state"] != "running":
             return result
@@ -7134,7 +7237,19 @@ class ResidentTestChatRun:
         diagnostic = session_diagnostic(self.session, include_advisory=False)
         if diagnostic is not None:
             self._done = True
-            return {"state": "failed", "text": "", "error": {"code": diagnostic}}
+            diag_url = _safe_error_action_url(
+                native_module().poll_diagnostic_url(
+                    getattr(self.session, "native_diagnostic", None), final=True
+                )
+            )
+            return {
+                "state": "failed",
+                "text": "",
+                "error": {
+                    "code": diagnostic,
+                    **_action_url_fields(diag_url),
+                },
+            }
         result = self._invocation.poll()
         if result["state"] != "running":
             self._done = True
@@ -7146,7 +7261,19 @@ class ResidentTestChatRun:
             elif result["state"] == "failed" and self.session.native_diagnostic is not None:
                 final_diag = self.session.native_diagnostic.poll(final=True)
                 if final_diag is not None:
-                    return {"state": "failed", "text": "", "error": {"code": final_diag}}
+                    diag_url = _safe_error_action_url(
+                        native_module().poll_diagnostic_url(
+                            self.session.native_diagnostic, final=True
+                        )
+                    )
+                    return {
+                        "state": "failed",
+                        "text": "",
+                        "error": {
+                            "code": final_diag,
+                            **_action_url_fields(diag_url),
+                        },
+                    }
             return result
         if not self.session.is_alive():
             self._done = True
@@ -7586,6 +7713,7 @@ class Host:
         self._warm_backoff = {}
         self._warming = set()
         self._token_refreshing = set()
+        self._account_refreshing = set()
         self._token_refresh_backoff = {}
         self.active_infers = {}
         self.last_inference = {}
@@ -8500,43 +8628,7 @@ class Host:
         payload = getattr(self, "payload", None)
         if payload is None:
             return None
-        agy_path = payload / "agy"
-        try:
-            info = os.stat(agy_path, follow_symlinks=False)
-        except OSError:
-            return None
-        stat_key = (
-            info.st_dev,
-            info.st_ino,
-            info.st_size,
-            info.st_ctime_ns,
-            info.st_mtime_ns,
-        )
-        cached = getattr(self, "_agy_version_cache", None)
-        if cached is not None and cached[0] == stat_key:
-            return cached[1]
-        version = None
-        if os.access(agy_path, os.X_OK):
-            try:
-                with agy_path.open("rb") as fh:
-                    is_elf = fh.read(4) == b"\x7fELF"
-                if is_elf:
-                    res = subprocess.run(
-                        [str(agy_path), "--version"],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
-                    )
-                    if res.returncode == 0:
-                        raw = (res.stdout or "").strip().splitlines()
-                        cand = raw[0].strip() if raw else ""
-                        if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
-                            version = cand
-            except (OSError, subprocess.SubprocessError):
-                version = None
-        self._agy_version_cache = (stat_key, version)
-        return version
+        return agy_build(payload / "agy")[0]
 
     def agy_patch_status(self):
         _, patch_info = self._inspect_installed_agy()
@@ -9375,6 +9467,8 @@ class Host:
         fingerprint = egress_fingerprint(proxy_url, opts)
         previous = current.get("business_evidence_egress_sha256")
         if previous != fingerprint.hex():
+            if env["id"] in getattr(self, "_account_refreshing", ()):
+                raise Failure(409, "gemini_operation_busy")
             # Legacy state learns its first baseline without invalidating the first
             # successful request. Subsequent changes survive runtime-cache resets.
             if previous is not None:
@@ -9786,56 +9880,280 @@ class Host:
         self._schedule_warm_locked(identifier, force=True)
         return True
 
-    def _extract_validation_url_from_cli_logs(self, env):
+    @staticmethod
+    def _extract_action_urls_from_raw_log(raw):
+        if not isinstance(raw, str) or not raw:
+            return None
+        json_pat = re.compile(
+            r'(?:\\)?"(?:validation_url|validationUrl|verification_url|verificationUrl|appeal_url|appealUrl)(?:\\)?"\s*:\s*(?:\\)?"([^"\r\n]+?)(?:\\)?"'
+        )
+        bare_pat = re.compile(
+            r"https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)/(?:\\u00[0-9a-fA-F]{2}|\\/|[^\s\"'<>\\])+"
+        )
+        best_validation = None
+        best_appeal = None
+        for pat, grp in ((json_pat, 1), (bare_pat, 0)):
+            for match in pat.finditer(raw):
+                candidate = (
+                    match.group(grp)
+                    .replace(r"\u0026", "&")
+                    .replace(r"\u003d", "=")
+                    .replace(r"\/", "/")
+                    .replace(r"\"", '"')
+                    .rstrip("\\")
+                    .strip()
+                )
+                safe = _safe_error_action_url(candidate)
+                if not safe:
+                    continue
+                if safe.startswith("https://accounts.google.com/"):
+                    best_validation = safe
+                elif best_appeal is None or not safe.startswith("https://accounts.google.com/"):
+                    best_appeal = safe
+        return best_validation or best_appeal
+
+    def _collect_cli_log_dirs(self, env, *, session=None):
+        dirs = []
+        seen = set()
+
+        def add_dir(path):
+            if path is None:
+                return
+            key = str(path)
+            if key in seen:
+                return
+            seen.add(key)
+            dirs.append(Path(path))
+
+        env_id = env.get("id") if isinstance(env, dict) else None
+        profile_name = env.get("profile") if isinstance(env, dict) else None
+        host_dir = getattr(self, "directory", None)
+        if host_dir is not None and isinstance(env_id, str) and env_id:
+            if isinstance(profile_name, str) and profile_name:
+                add_dir(Path(host_dir) / env_id / profile_name / "home" / ".gemini" / "antigravity-cli" / "log")
+            shards_root = Path(host_dir) / "_shards"
+            try:
+                if shards_root.is_dir() and not shards_root.is_symlink():
+                    for shard_dir in shards_root.iterdir():
+                        try:
+                            if shard_dir.is_symlink() or not shard_dir.is_dir():
+                                continue
+                            add_dir(shard_dir / "accounts" / env_id / "home" / ".gemini" / "antigravity-cli" / "log")
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+        shards = getattr(self, "daemon_shards", None)
+        if isinstance(shards, dict) and isinstance(env_id, str) and env_id:
+            for shard in list(shards.values()):
+                acc_root = getattr(shard, "accounts_root", None)
+                if acc_root is not None:
+                    add_dir(Path(acc_root) / env_id / "home" / ".gemini" / "antigravity-cli" / "log")
+        if session is not None:
+            sess_dir = getattr(session, "directory", None)
+            if sess_dir is not None:
+                add_dir(Path(sess_dir) / "home" / ".gemini" / "antigravity-cli" / "log")
+            native_dir = getattr(session, "native_dir", None)
+            if native_dir is not None:
+                add_dir(Path(native_dir))
+                add_dir(Path(native_dir) / "acc")
+        return dirs
+
+    def _extract_validation_url_from_cli_logs(self, env, *, session=None):
         if not isinstance(env, dict):
             return None
         env_id = env.get("id")
-        profile_name = env.get("profile")
-        if not isinstance(env_id, str) or not env_id or not isinstance(profile_name, str) or not profile_name:
-            return None
-        log_dir = self.directory / env_id / profile_name / "home" / ".gemini" / "antigravity-cli" / "log"
-        try:
-            dir_stat = log_dir.lstat()
-            if not stat.S_ISDIR(dir_stat.st_mode):
-                return None
-            candidates = []
-            for entry in log_dir.iterdir():
-                if not entry.name.startswith("cli-") or not entry.name.endswith(".log"):
-                    continue
+        active_session = session
+        if active_session is None and isinstance(env_id, str) and env_id:
+            native_sessions = getattr(self, "native_sessions", None)
+            if isinstance(native_sessions, dict):
+                active_session = native_sessions.get(env_id)
+        if active_session is not None:
+            diag = getattr(active_session, "native_diagnostic", None)
+            if diag is not None:
                 try:
-                    info = entry.lstat()
-                except OSError:
+                    diag_url = _safe_error_action_url(
+                        native_module().poll_diagnostic_url(diag, final=True)
+                    )
+                    if diag_url:
+                        return diag_url
+                except Exception:
+                    pass
+        candidates = []
+        for log_dir in self._collect_cli_log_dirs(env, session=active_session):
+            try:
+                if log_dir.is_symlink():
                     continue
-                if stat.S_ISREG(info.st_mode):
-                    candidates.append((info.st_mtime_ns, entry))
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            for _, log_path in candidates[:2]:
-                fd = None
-                try:
-                    fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW)
-                    info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode):
-                        continue
-                    size = info.st_size
-                    if size <= 0:
-                        continue
-                    tail_bytes = min(size, 65536)
-                    if size > tail_bytes:
-                        os.lseek(fd, size - tail_bytes, os.SEEK_SET)
-                    raw = os.read(fd, tail_bytes).decode("utf-8", "replace")
-                except OSError:
+                dir_stat = log_dir.lstat()
+                if not stat.S_ISDIR(dir_stat.st_mode):
                     continue
-                finally:
-                    if fd is not None:
-                        os.close(fd)
-                matches = re.findall(r'"validation_url"\s*:\s*"([^"\\]+)"', raw)
-                for candidate in reversed(matches):
-                    safe = _safe_error_action_url(candidate)
-                    if safe:
-                        return safe
-        except OSError:
-            return None
+                for entry in log_dir.iterdir():
+                    if not entry.name.endswith(".log"):
+                        continue
+                    try:
+                        info = entry.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        candidates.append((info.st_mtime_ns, entry))
+            except OSError:
+                continue
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _, log_path in candidates[:6]:
+            fd = None
+            try:
+                fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                size = info.st_size
+                if size <= 0:
+                    continue
+                tail_bytes = min(size, 65536)
+                if size > tail_bytes:
+                    os.lseek(fd, size - tail_bytes, os.SEEK_SET)
+                raw = os.read(fd, tail_bytes).decode("utf-8", "replace")
+            except OSError:
+                continue
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            safe = self._extract_action_urls_from_raw_log(raw)
+            if safe:
+                return safe
         return None
+
+    def _resolve_verification_action_urls(
+        self,
+        env,
+        *,
+        proxy_url=None,
+        model=None,
+        session=None,
+        error_code=None,
+        timeout=10,
+        allow_network_probe=True,
+    ):
+        if not isinstance(env, dict):
+            return {}
+        fields = {}
+
+        def _merge(val):
+            for k, v in _action_url_fields(val).items():
+                fields.setdefault(k, v)
+
+        _merge(self._extract_validation_url_from_cli_logs(env, session=session))
+        account = env.get("account") if isinstance(env.get("account"), dict) else {}
+        _merge(account.get("validation_url"))
+        _merge(account.get("appeal_url"))
+        eff_error_code = (
+            error_code
+            if isinstance(error_code, str) and error_code
+            else account.get("error_code")
+        )
+        if not eff_error_code:
+            ob = env.get("onboarding")
+            steps = ob.get("steps") if isinstance(ob, dict) else None
+            if isinstance(steps, dict):
+                cur = ob.get("current_step")
+                cur_step = steps.get(cur) if isinstance(cur, str) else None
+                if isinstance(cur_step, dict) and cur_step.get("status") == "failed":
+                    eff_error_code = cur_step.get("error_code")
+        if eff_error_code == "gemini_account_suspended":
+            has_needed_urls = "appeal_url" in fields
+        elif eff_error_code == "gemini_account_ineligible":
+            has_needed_urls = bool(fields)
+        else:
+            has_needed_urls = "validation_url" in fields
+        if has_needed_urls or not allow_network_probe:
+            return fields
+        env_id = env.get("id")
+        profile_name = env.get("profile")
+        if (
+            not isinstance(env_id, str)
+            or not env_id
+            or not isinstance(profile_name, str)
+            or not profile_name
+            or env.get("auth_method", "oauth") != "oauth"
+            or env.get("oauth_imported")
+        ):
+            return fields
+        eff_proxy = proxy_url if isinstance(proxy_url, str) and proxy_url.strip() else None
+        if eff_proxy is None:
+            entry = self._runtime_proxy_entry(env_id)
+            if entry and entry[0] == env.get("proxy_id"):
+                eff_proxy = entry[1]
+        if not eff_proxy:
+            return fields
+        now_mono = time.monotonic()
+        eff_timeout = max(5, min(16, int(timeout)))
+        probe_cache = getattr(self, "_validation_url_probe_at", None)
+        if probe_cache is None:
+            probe_cache = {}
+            self._validation_url_probe_at = probe_cache
+        probe_key = (env_id, eff_error_code or "")
+        last_entry = probe_cache.get(probe_key)
+        if isinstance(last_entry, tuple) and len(last_entry) == 2:
+            last_probe, prev_timeout = last_entry
+        elif isinstance(last_entry, (int, float)):
+            last_probe, prev_timeout = last_entry, 0
+        else:
+            last_probe, prev_timeout = None, 0
+        if (
+            isinstance(last_probe, (int, float))
+            and now_mono - last_probe < 2.0
+            and eff_timeout < prev_timeout + 4
+        ):
+            return fields
+        host_dir = getattr(self, "directory", None)
+        if host_dir is None:
+            return fields
+        self._heal_env_dir_perms(env)
+        profile_dir = Path(host_dir) / env_id / profile_name
+        env_platform = env_computer_platform(env)
+        try:
+            res = read_account(
+                self.env_uid(env),
+                eff_proxy,
+                "oauth-validation-url",
+                profile=profile_dir,
+                timeout=eff_timeout,
+                agy_path=self._agy_path(),
+                platform=env_platform,
+                model=model,
+                project_id=account.get("project_id"),
+            )
+        except (Failure, OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+            probe_cache[probe_key] = (time.monotonic(), eff_timeout)
+            return fields
+        if isinstance(res, dict):
+            _merge(res.get("validation_url"))
+            _merge(res.get("appeal_url"))
+        if fields:
+            probe_cache.pop(probe_key, None)
+        else:
+            probe_cache[probe_key] = (time.monotonic(), eff_timeout)
+        return fields
+
+    def _resolve_verification_action_url(
+        self,
+        env,
+        *,
+        proxy_url=None,
+        model=None,
+        session=None,
+        timeout=10,
+        allow_network_probe=True,
+    ):
+        fields = self._resolve_verification_action_urls(
+            env,
+            proxy_url=proxy_url,
+            model=model,
+            session=session,
+            timeout=timeout,
+            allow_network_probe=allow_network_probe,
+        )
+        return fields.get("validation_url") or fields.get("appeal_url")
 
     def _clear_eligibility_verified_on_failure_locked(
         self,
@@ -10159,6 +10477,7 @@ class Host:
         detail=None,
         upstream_reason=None,
         validation_url=None,
+        appeal_url=None,
     ):
         if state == "failed" and code == "gemini_inference_cancelled":
             state = "cancelled"
@@ -10167,9 +10486,6 @@ class Host:
         )
         safe_reason = (
             _normalize_error_reason(upstream_reason) if state == "failed" else None
-        )
-        safe_url = (
-            _safe_error_action_url(validation_url) if state == "failed" else None
         )
         evidence.update(
             state=state,
@@ -10188,15 +10504,17 @@ class Host:
             evidence["upstream_reason"] = safe_reason
         else:
             evidence.pop("upstream_reason", None)
-        if safe_url:
-            if safe_url.startswith("https://accounts.google.com/"):
-                evidence["validation_url"] = safe_url
-                evidence.pop("appeal_url", None)
-            else:
-                evidence["appeal_url"] = safe_url
-                evidence.pop("validation_url", None)
+        action_fields = {}
+        if state == "failed":
+            action_fields.update(_action_url_fields(validation_url))
+            action_fields.update(_action_url_fields(appeal_url))
+        if "validation_url" in action_fields:
+            evidence["validation_url"] = action_fields["validation_url"]
         else:
             evidence.pop("validation_url", None)
+        if "appeal_url" in action_fields:
+            evidence["appeal_url"] = action_fields["appeal_url"]
+        else:
             evidence.pop("appeal_url", None)
 
     def touch_environment(self, env, *, invalidate_business=True):
@@ -10364,7 +10682,38 @@ class Host:
             raise Failure(503, issue)
         return uid, None, auth
 
-    def _sync_profile_token(self, env, run):
+    @staticmethod
+    def _token_expiry_ts(raw_bytes):
+        if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+            return None
+        try:
+            data = json.loads(raw_bytes)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        token = (
+            data.get("token")
+            if isinstance(data, dict) and isinstance(data.get("token"), dict)
+            else data
+        )
+        if not isinstance(token, dict):
+            return None
+        expiry = token.get("expiry") or token.get("expires_at") or token.get("expiresAt")
+        if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) and expiry > 0:
+            return expiry / 1000.0 if expiry >= 10_000_000_000 else float(expiry)
+        if isinstance(expiry, str) and expiry.strip():
+            normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
+            if normalized.endswith("Z"):
+                normalized = normalized[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(normalized)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.timestamp()
+            except ValueError:
+                return None
+        return None
+
+    def _sync_profile_token(self, env, run, *, initial_bytes=None):
         profile_name = env.get("profile")
         if not profile_name or env.get("auth_method", "oauth") != "oauth":
             return False
@@ -10373,29 +10722,84 @@ class Host:
         if not updated:
             return False
         _, new_bytes = updated
+        if initial_bytes is not None and new_bytes == initial_bytes:
+            return False
         profile_dir = self.directory / env["id"] / profile_name
-        current = profile_secrets(profile_dir, uid, include_raw=True)
-        if current and current[1] == new_bytes:
-            return False
         token_dir = profile_dir / "home" / ".gemini" / "antigravity-cli"
-        token_name = profile_token_name(profile_dir, uid)
-        target = token_dir / token_name
-        staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
+        lock_fd = None
+        dir_fd = None
         try:
-            with os.fdopen(
-                os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
-            ) as out:
-                out.write(new_bytes)
-                out.flush()
-                os.fsync(out.fileno())
-            os.chown(staging, uid, uid)
-            os.chmod(staging, 0o600)
-            staging.replace(target)
-            return True
-        except OSError:
-            return False
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            file_flags = (
+                os.O_RDWR
+                | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                dir_fd = os.open(os.fspath(token_dir), dir_flags)
+                lock_fd = os.open(".oauth-refresh.lock", file_flags, 0o600, dir_fd=dir_fd)
+                try:
+                    os.fchown(lock_fd, uid, uid)
+                except OSError:
+                    pass
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                    lock_fd = None
+            finally:
+                if dir_fd is not None:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
+                    dir_fd = None
+
+            current = profile_secrets(profile_dir, uid, include_raw=True)
+            if current and current[1] == new_bytes:
+                return False
+            if initial_bytes is not None and current and current[1] != initial_bytes:
+                new_exp = self._token_expiry_ts(new_bytes)
+                cur_exp = self._token_expiry_ts(current[1])
+                if new_exp is None or (cur_exp is not None and new_exp <= cur_exp):
+                    return False
+            token_name = profile_token_name(profile_dir, uid)
+            target = token_dir / token_name
+            staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
+            try:
+                with os.fdopen(
+                    os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+                ) as out:
+                    out.write(new_bytes)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.chown(staging, uid, uid)
+                os.chmod(staging, 0o600)
+                staging.replace(target)
+                return True
+            except OSError:
+                return False
+            finally:
+                staging.unlink(missing_ok=True)
         finally:
-            staging.unlink(missing_ok=True)
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
 
     def _profile_credential_health(self, env, *, skew_seconds=TOKEN_REFRESH_SKEW_SECONDS):
         profile_name = env.get("profile")
@@ -10528,11 +10932,17 @@ class Host:
         status = cls._HEADLESS_ERROR_STATUS.get(err_code, 502)
         raise Failure(status, err_code or "gemini_proxy_error", message=err_msg)
 
-    def pull_models(self, env, proxy_url, *, allow_reauth_probe=False, egress_options=None):
-        self._heal_env_dir_perms(env)
-        uid, key, auth = self.operation_account(
-            env, allow_concurrent_infer=True, allow_reauth_probe=allow_reauth_probe
-        )
+    def pull_models(
+        self, env, proxy_url, *, allow_reauth_probe=False, egress_options=None, refresh_target=None
+    ):
+        with self.lock:
+            live = self._refresh_target_locked(env, refresh_target)
+            if refresh_target is not None and self.running(live["id"]):
+                raise Failure(409, "gemini_operation_busy")
+            self._heal_env_dir_perms(live)
+            uid, key, auth = self.operation_account(
+                live, allow_concurrent_infer=True, allow_reauth_probe=allow_reauth_probe
+            )
         opts = normalize_egress_options(egress_options)
         fetched_data = None
         if key:
@@ -10578,11 +10988,27 @@ class Host:
                     "checked_at": now(),
                 }
             finally:
-                self._sync_profile_token(env, run)
-                run.close()
+                synced_token = False
+                sync_env = None
+                try:
+                    with self.lock:
+                        live = self._refresh_target_locked(env, refresh_target)
+                        initial_bytes = (
+                            auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
+                        )
+                        synced_token = self._sync_profile_token(
+                            live, run, initial_bytes=initial_bytes
+                        )
+                        if synced_token:
+                            sync_env = live
+                finally:
+                    run.close()
+                if synced_token and sync_env is not None:
+                    self._sync_live_runtime_token(sync_env)
         if not models:
             raise Failure(502, "gemini_models_empty")
         with self.lock:
+            env = self._refresh_target_locked(env, refresh_target)
             if fetched_data is not None:
                 # Keep the image models the upstream catalog lists for this account.
                 image_models = [
@@ -10764,7 +11190,9 @@ class Host:
             normalized_groups = _normalize_usage_quota_groups(parsed)
             parsed_groups = parsed.get("groups") if isinstance(parsed.get("groups"), list) else []
             # Persist refreshed OAuth token back to profile before tearing down temp HOME.
-            self._sync_profile_token(env_snapshot, run)
+            initial_bytes = auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
+            if self._sync_profile_token(env_snapshot, run, initial_bytes=initial_bytes):
+                self._sync_live_runtime_token(env_snapshot)
         except Failure:
             raise
         except (OSError, subprocess.SubprocessError) as err:
@@ -10939,6 +11367,12 @@ class Host:
             "latency_ms": round((time.monotonic() - started) * 1000),
         }
 
+    def _get_admission_lock(self):
+        lock = self.__dict__.get("_admission_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_admission_lock", threading.Lock())
+        return lock
+
     def save_environment(self, env, updated):
         if self.business_evidence_identity(env) != self.business_evidence_identity(
             updated
@@ -10948,7 +11382,7 @@ class Host:
         self.last_inference.pop(env["id"], None)
         # Keep the object identity used by live workers. Admission must see
         # either version, never the empty mapping between these two operations.
-        with self._admission_lock:
+        with self._get_admission_lock():
             env.clear()
             env.update(updated)
 
@@ -11215,6 +11649,7 @@ class Host:
         identifier = env["id"]
         if (
             body.get("previous_proxy_id") != env["proxy_id"]
+            or identifier in getattr(self, "_account_refreshing", ())
             or self.running(identifier)
             or identifier in self.terminals
         ):
@@ -11575,11 +12010,20 @@ class Host:
                 url = _safe_error_action_url(outcome.get("validation_url"))
                 if url and url.startswith("https://accounts.google.com/"):
                     record["validation_url"] = url
+                    acc = env.setdefault("account", {})
+                    if isinstance(acc, dict):
+                        acc["validation_url"] = url
                 elif url:
                     record["appeal_url"] = url
+                    acc = env.setdefault("account", {})
+                    if isinstance(acc, dict):
+                        acc["appeal_url"] = url
                 appeal = _safe_error_action_url(outcome.get("appeal_url"))
                 if appeal:
                     record["appeal_url"] = appeal
+                    acc = env.setdefault("account", {})
+                    if isinstance(acc, dict):
+                        acc["appeal_url"] = appeal
                 ob.update(status="failed", current_step=step)
             ob["updated_at"] = ts
             self.touch_environment(env, invalidate_business=False)
@@ -11613,6 +12057,7 @@ class Host:
             profile=profile_dir,
             timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
             agy_path=self._agy_path(),
+            stage="init",
             **({"platform": platform} if platform else {}),
         )
         if not isinstance(account, dict):
@@ -11625,7 +12070,7 @@ class Host:
             return {
                 "ok": False,
                 "error_code": "gemini_onboarding_project_missing",
-                "error_message": "Google 未返回 Code Assist 项目（onboardUser 未完成）",
+                "error_message": "Google loadCodeAssist 未返回有效的 Code Assist 项目 ID，请在官方 agy 中确认所选方案后重试初始化",
                 "_account": account,
             }
         self._write_onboarding_caches(env, profile_dir, project.strip())
@@ -11846,23 +12291,37 @@ class Host:
         except native_module().NativeFailure as err:
             timed_out = time.monotonic() >= deadline
             code = "gemini_inference_timeout" if timed_out else err.code
-            resolved_validation_url = _safe_error_action_url(err.validation_url)
-            if resolved_validation_url is None and code == "gemini_account_verification_required":
-                resolved_validation_url = self._extract_validation_url_from_cli_logs(env)
+            action_fields = _action_url_fields(err.validation_url)
+            if code in (
+                "gemini_account_verification_required",
+                "gemini_account_ineligible",
+                "gemini_account_suspended",
+            ):
+                resolved_fields = self._resolve_verification_action_urls(
+                    snapshot,
+                    proxy_url=proxy_url,
+                    model=model,
+                    session=session,
+                    error_code=code,
+                    timeout=max(4, min(10, int(max(1.0, deadline - time.monotonic())))),
+                )
+                for k, v in resolved_fields.items():
+                    action_fields.setdefault(k, v)
             self.finish_inference(
                 evidence,
                 "failed",
                 code,
                 detail=err.message,
                 upstream_reason=err.upstream_reason,
-                validation_url=resolved_validation_url,
+                validation_url=action_fields.get("validation_url"),
+                appeal_url=action_fields.get("appeal_url"),
             )
             return {
                 "ok": False,
                 "error_code": code if code in ONBOARDING_ERROR_CODES else "gemini_inference_failed",
                 "error_message": err.message,
                 "upstream_reason": err.upstream_reason,
-                "validation_url": resolved_validation_url,
+                **action_fields,
                 "model": model,
                 "_evidence": (evidence, proxy_digest),
             }
@@ -11874,8 +12333,33 @@ class Host:
                 if isinstance(err, Failure) and err.code in ONBOARDING_ERROR_CODES
                 else "gemini_inference_failed"
             )
-            self.finish_inference(evidence, "failed", code)
-            return {"ok": False, "error_code": code, "model": model}
+            action_fields = {}
+            if code in (
+                "gemini_account_verification_required",
+                "gemini_account_ineligible",
+                "gemini_account_suspended",
+            ):
+                action_fields = self._resolve_verification_action_urls(
+                    snapshot,
+                    proxy_url=proxy_url,
+                    model=model,
+                    session=session,
+                    error_code=code,
+                    timeout=max(4, min(10, int(max(1.0, deadline - time.monotonic())))),
+                )
+            self.finish_inference(
+                evidence,
+                "failed",
+                code,
+                validation_url=action_fields.get("validation_url"),
+                appeal_url=action_fields.get("appeal_url"),
+            )
+            return {
+                "ok": False,
+                "error_code": code,
+                **action_fields,
+                "model": model,
+            }
         finally:
             if conn is not None:
                 conn.close()
@@ -13036,6 +13520,81 @@ class Host:
             os.chown(proj_file, uid, uid)
         return profile_id
 
+    def _refresh_target_locked(self, env, refresh_target):
+        if refresh_target is None:
+            return env
+        live, binding = refresh_target
+        if (
+            self.environments.get(env["id"]) is not live
+            or self.business_inference_binding(live) != binding
+            or onboarding_gated(live)
+        ):
+            raise Failure(409, "gemini_environment_conflict")
+        return live
+
+    def _refresh_request(self, body):
+        identifier = body.get("id")
+        with self.lock:
+            self._reject_if_maintenance_draining()
+            if not isinstance(identifier, str) or identifier not in self.environments:
+                raise Failure(404)
+            env = self.environments[identifier]
+            if onboarding_gated(env):
+                raise Failure(409, "gemini_environment_conflict")
+            if body.get("proxy_id") != env["proxy_id"]:
+                raise Failure(409)
+            proxy_url = body.get("proxy_url")
+            proxy_config(proxy_url)
+            verify_proxy_sha256(body, proxy_url)
+            egress_opts = normalize_egress_options(body.get("egress_options"))
+            self.ensure_payload(legacy_install=False)
+            if env["auth_state"] not in ("authorized", "reauth_required") or (
+                env.get("auth_method") != "api_key"
+                and not (env.get("profile") or env.get("oauth_imported"))
+            ):
+                raise Failure(409)
+            if (
+                identifier in self._account_refreshing
+                or identifier in self._token_refreshing
+                or identifier in self.terminals
+            ):
+                raise Failure(409, "gemini_operation_busy")
+            self._remember_runtime_proxy(env, proxy_url, egress_opts)
+            # Only periodic, profile-backed reads need to leave the serialized
+            # control path. Keep imports and explicit recovery on their old path.
+            periodic = bool(body.get("periodic"))
+            force_models = bool(body.get("force_pull_models"))
+            if (
+                not periodic
+                or force_models
+                or env.get("auth_method") == "api_key"
+                or env.get("oauth_imported")
+                or env["auth_state"] != "authorized"
+            ):
+                return self.refresh_account(
+                    env,
+                    proxy_url,
+                    periodic=periodic,
+                    force_pull_models=force_models,
+                    **({"egress_options": egress_opts} if egress_opts else {}),
+                )
+            snapshot = dict(env)
+            binding = self.business_inference_binding(env)
+            self._account_refreshing.add(identifier)
+        try:
+            # The maintenance lease spans the probe, but /list and the accept loop
+            # (via cleanup) must be able to acquire the host lock during network I/O.
+            return self.refresh_account(
+                snapshot,
+                proxy_url,
+                periodic=True,
+                refresh_target=(env, binding),
+                **({"egress_options": egress_opts} if egress_opts else {}),
+            )
+        finally:
+            with self.lock:
+                self._account_refreshing.discard(identifier)
+
     def refresh_account(
         self,
         env,
@@ -13045,12 +13604,16 @@ class Host:
         egress_options=None,
         periodic=False,
         force_pull_models=False,
+        refresh_target=None,
     ):
         if onboarding_gated(env):
             raise Failure(409, "gemini_environment_conflict")
         directory = self.directory / env["id"]
         opts = normalize_egress_options(egress_options)
         pull_kwargs = {"egress_options": opts} if opts else {}
+
+        if refresh_target is not None:
+            pull_kwargs["refresh_target"] = refresh_target
         tier_changed = False
         agy_refreshed = False
         if env.get("auth_method") == "api_key":
@@ -13109,6 +13672,7 @@ class Host:
             )
             if (
                 account.get("state") == "reauth_required"
+                and account.get("error_kind") != "grant_revoked"
                 and has_refresh
                 and not agy_refreshed
                 and can_run_agy
@@ -13138,6 +13702,7 @@ class Host:
                 account.get("state") == "reauth_required"
                 and has_refresh
                 and account.get("error_kind") == "grant_revoked"
+                and not (periodic and env.get("auth_state") == "reauth_required")
             ):
                 if REAUTH_CONFIRM_DELAY_SECS > 0:
                     time.sleep(REAUTH_CONFIRM_DELAY_SECS)
@@ -13205,6 +13770,7 @@ class Host:
         # check keeps network I/O and agy outside it, #1674). Every shared-state
         # change below needs the lock; RLock keeps locked callers unaffected.
         with self.lock:
+            env = self._refresh_target_locked(env, refresh_target)
             if self.environments.get(env["id"]) is not env or onboarding_gated(env):
                 return self.view(env)
             prev_eligibility = (env.get("account") or {}).get("eligibility")
@@ -13345,6 +13911,17 @@ class Host:
                                     merged_catalog.append(entry)
                     if merged_catalog:
                         account["model_catalog"] = merged_catalog
+                if not tier_changed and prev_account.get("usage_source") == "agy_usage":
+                    if not account.get("quota_groups"):
+                        if isinstance(prev_account.get("quota_groups"), list):
+                            account["quota_groups"] = prev_account["quota_groups"]
+                        if isinstance(prev_account.get("usage_groups"), list):
+                            account["usage_groups"] = prev_account["usage_groups"]
+                        account["usage_source"] = "agy_usage"
+                        if prev_account.get("usage_probed_at"):
+                            account["usage_probed_at"] = prev_account["usage_probed_at"]
+                        if prev_account.get("usage_probe_error") is not None:
+                            account["usage_probe_error"] = prev_account["usage_probe_error"]
                 env["account"] = account
             previous_auth_state = env["auth_state"]
             if account.get("state") == "reauth_required":
@@ -13624,6 +14201,74 @@ class Host:
             "ttl_ms": 30000,
         }
 
+    def resolve_validation_url_request(self, body):
+        self._reject_if_maintenance_draining()
+        identifier = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(identifier, str) or not ID.fullmatch(identifier):
+            raise Failure(400)
+        with self.lock:
+            env = self.environments.get(identifier)
+            if env is None:
+                raise Failure(404)
+            proxy_url = body.get("proxy_url") if isinstance(body, dict) else None
+            if proxy_url is not None:
+                if body.get("proxy_id") != env["proxy_id"]:
+                    raise Failure(409)
+                proxy_config(proxy_url)
+                verify_proxy_sha256(body, proxy_url)
+                egress_opts = normalize_egress_options(body.get("egress_options"))
+                self._remember_runtime_proxy(env, proxy_url, egress_opts)
+            snapshot = dict(env)
+            binding = self.business_evidence_identity(env)
+            model = body.get("model") if isinstance(body, dict) and isinstance(body.get("model"), str) else None
+        action_fields = self._resolve_verification_action_urls(
+            snapshot,
+            proxy_url=proxy_url,
+            model=model,
+            timeout=15,
+        )
+        with self.lock:
+            current = self.environments.get(identifier)
+            if current is None:
+                raise Failure(404)
+            if action_fields and self.business_evidence_identity(current) == binding:
+                changed = False
+                acc = current.get("account")
+                if not isinstance(acc, dict):
+                    acc = {}
+                    current["account"] = acc
+                for field_key in ("validation_url", "appeal_url"):
+                    val = action_fields.get(field_key)
+                    if val and acc.get(field_key) != val:
+                        acc[field_key] = val
+                        changed = True
+                ob = current.get("onboarding")
+                steps = ob.get("steps") if isinstance(ob, dict) else None
+                if isinstance(steps, dict):
+                    for step in steps.values():
+                        if not isinstance(step, dict) or step.get("status") != "failed":
+                            continue
+                        if step.get("error_code") not in (
+                            "gemini_account_verification_required",
+                            "gemini_account_suspended",
+                            "gemini_account_ineligible",
+                        ):
+                            continue
+                        for field_key in ("validation_url", "appeal_url"):
+                            val = action_fields.get(field_key)
+                            if val and not step.get(field_key):
+                                step[field_key] = val
+                                changed = True
+                if changed:
+                    self.touch_environment(current, invalidate_business=False)
+                    self.save()
+            return {
+                "validation_url": action_fields.get("validation_url"),
+                "appeal_url": action_fields.get("appeal_url"),
+                "onboarding": self.onboarding_view(current),
+                "environment": self.view(current),
+            }
+
     def token_refresh_request(self, body, *, locked=False):
         self._reject_if_maintenance_draining()
         identifier = body.get("id") if isinstance(body, dict) else None
@@ -13662,7 +14307,7 @@ class Host:
             if refreshing is None:
                 refreshing = set()
                 self._token_refreshing = refreshing
-            if identifier in refreshing:
+            if identifier in refreshing or identifier in getattr(self, "_account_refreshing", ()):
                 return (
                     {
                         "ok": True,
@@ -13860,7 +14505,7 @@ class Host:
                         acc["data_at"] = acc.get("checked_at")
                     acc["state"] = "reauth_required"
                     acc["checked_at"] = res.get("checked_at") or now()
-                    for err_key in ("error_code", "error_message", "http_status"):
+                    for err_key in ("error_code", "error_message", "error_kind", "http_status"):
                         if res.get(err_key) is not None:
                             acc[err_key] = res[err_key]
                     current["account"] = acc
@@ -14410,6 +15055,8 @@ class Host:
         }
 
     def request(self, operation, body):
+        if operation == "refresh":
+            return self._run_with_maintenance_lock(lambda: self._refresh_request(body))
         if operation == "infer-admit":
             return self._infer_admit(body.get("id"))
         if operation == "infer-target":
@@ -14418,6 +15065,8 @@ class Host:
             return self.usage_probe_request(body, locked=False)
         if operation == "token-refresh":
             return self.token_refresh_request(body, locked=False)
+        if operation == "resolve-validation-url":
+            return self.resolve_validation_url_request(body)
         if operation == "onboarding-step":
             # Takes the lock only around its own state reads/writes (long network work), and
             # holds the shared maintenance lock like every mutating operation.
@@ -14452,12 +15101,12 @@ class Host:
             # are serialized here, so only the affected environment needs a fence.
             if operation not in ("logout", "delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
                 return self._locked_request(operation, body)
-            with self._admission_lock:
+            with self._get_admission_lock():
                 self._admission_change = body.get("id")
             try:
                 return self._locked_request(operation, body)
             finally:
-                with self._admission_lock:
+                with self._get_admission_lock():
                     self._admission_change = None
 
     def _infer_admit(self, identifier):
@@ -14468,9 +15117,9 @@ class Host:
         try:
             if not isinstance(identifier, str):
                 raise Failure(409, "gemini_environment_conflict")
-            with self._admission_lock:
+            with self._get_admission_lock():
                 self._reject_if_maintenance_draining()
-                if self._admission_change == identifier:
+                if getattr(self, "_admission_change", None) == identifier:
                     raise Failure(409, "gemini_operation_busy")
                 env = self.environments.get(identifier)
                 self._check_admission_locked(env)
@@ -14503,8 +15152,10 @@ class Host:
             if isinstance(entry, dict) and entry.get("process") is not None
         )
         active_terminals = len(terminals_map)
-        active_ops = max(0, int(getattr(self, "_active_ops", 0) or 0)) + len(
-            getattr(self, "_onboarding_running", ()) or ()
+        active_ops = (
+            max(0, int(getattr(self, "_active_ops", 0) or 0))
+            + len(getattr(self, "_onboarding_running", ()) or ())
+            + len(getattr(self, "_account_refreshing", ()))
         )
         busy = bool(active_terminals or active_infers or active_runs or active_ops)
         return {
@@ -14516,7 +15167,7 @@ class Host:
         }
 
     def _maintenance_drain(self, active=True):
-        with self._admission_lock:
+        with self._get_admission_lock():
             self._maintenance_draining = bool(active)
         stopped_idle = 0
         if self._maintenance_draining:
@@ -14550,7 +15201,7 @@ class Host:
         }
 
     def _maintenance_interrupt(self):
-        with self._admission_lock:
+        with self._get_admission_lock():
             self._maintenance_draining = True
         interrupted_infers = 0
         interrupted_runs = 0
@@ -14647,6 +15298,8 @@ class Host:
         return self._run_with_maintenance_lock(lambda: self._request(operation, body))
 
     def _request(self, operation, body):
+        if operation == "refresh":
+            return self._refresh_request(body)
         if operation == "maintenance-status":
             return {"busy": self._maintenance_activity_counts()["busy"]}
         if operation == "maintenance-sandbox":
@@ -15049,7 +15702,14 @@ class Host:
             identifier in self._onboarding_active() or identifier in getattr(self, "_smoke_draining", ())
         ):
             raise Failure(409, "gemini_operation_busy")
-        if operation in ("models", "test-chat", "refresh") and onboarding_gated(env):
+        # The account helper may rotate a token directly in the profile. Fence
+        # same-slot profile changes until it exits, without stalling other slots.
+        if identifier in getattr(self, "_account_refreshing", ()) and operation in (
+            "logout", "delete", "disable", "authorize-rt", "onboarding-reset",
+            "fingerprint-reset", "terminal-start", "models",
+        ):
+            raise Failure(409, "gemini_operation_busy")
+        if operation in ("models", "test-chat") and onboarding_gated(env):
             raise Failure(409, "gemini_environment_conflict")
         if operation == "get":
             self.inspect_payload()
@@ -15255,21 +15915,6 @@ class Host:
             )
         if operation == "test-chat":
             return self.start_run(env, proxy_url, body)
-        if operation == "refresh":
-            self.ensure_payload(legacy_install=False)
-            if env["auth_state"] not in ("authorized", "reauth_required") or (
-                env.get("auth_method") != "api_key"
-                and not (env.get("profile") or env.get("oauth_imported"))
-            ):
-                raise Failure(409)
-            self._remember_runtime_proxy(env, proxy_url, egress_opts)
-            return self.refresh_account(
-                env,
-                proxy_url,
-                periodic=bool(body.get("periodic")),
-                force_pull_models=bool(body.get("force_pull_models")),
-                **({"egress_options": egress_opts} if egress_opts else {}),
-            )
         if env.get("auth_method", "oauth") != "oauth":
             raise Failure(409)
         if operation == "authorize-rt":
@@ -15750,6 +16395,7 @@ class Host:
         failoverable=None,
         upstream_status=None,
         validation_url=None,
+        appeal_url=None,
         limit=None,
         actual=None,
     ):
@@ -15768,8 +16414,10 @@ class Host:
             extra["failoverable"] = failoverable
         if type(upstream_status) is int and 400 <= upstream_status <= 599:
             extra["upstream_status"] = upstream_status
-        if isinstance(validation_url, str) and validation_url.strip():
-            extra["validation_url"] = validation_url.strip()
+        for key, value in _action_url_fields(validation_url).items():
+            extra[key] = value
+        for key, value in _action_url_fields(appeal_url).items():
+            extra[key] = value
         if (
             type(limit) is int
             and type(actual) is int
@@ -16176,9 +16824,21 @@ class Host:
             else:
                 safe_msg = None
             upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
-            validation_url = None if diagnostic is not None else _safe_error_action_url(getattr(error, "validation_url", None))
-            if validation_url is None and code == "gemini_account_verification_required":
-                validation_url = self._extract_validation_url_from_cli_logs(ctx.get("env"))
+            action_fields = _action_url_fields(getattr(error, "validation_url", None))
+            if code in (
+                "gemini_account_verification_required",
+                "gemini_account_ineligible",
+                "gemini_account_suspended",
+            ):
+                resolved_fields = self._resolve_verification_action_urls(
+                    ctx.get("env") or {},
+                    proxy_url=ctx.get("proxy_url"),
+                    model=ctx.get("model"),
+                    session=session,
+                    error_code=code,
+                )
+                for k, v in resolved_fields.items():
+                    action_fields.setdefault(k, v)
             limit = None if diagnostic is not None else getattr(error, "limit", None)
             actual = None if diagnostic is not None else getattr(error, "actual", None)
             if code in (
@@ -16196,7 +16856,7 @@ class Host:
             ctx["error_meta"] = {
                 "detail": safe_msg,
                 "upstream_reason": upstream_reason,
-                "validation_url": validation_url,
+                **action_fields,
             }
             self._emit_json_error(
                 handler,
@@ -16210,7 +16870,8 @@ class Host:
                 retryable=getattr(error, "retryable", None),
                 failoverable=getattr(error, "failoverable", None),
                 upstream_status=getattr(error, "upstream_status", None),
-                validation_url=validation_url,
+                validation_url=action_fields.get("validation_url"),
+                appeal_url=action_fields.get("appeal_url"),
                 limit=limit,
                 actual=actual,
             )
@@ -16416,6 +17077,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "onboarding-get",
                 "onboarding-reset",
                 "onboarding-step",
+                "resolve-validation-url",
             }:
                 raise Failure(404)
             if operation == "onboarding-step":

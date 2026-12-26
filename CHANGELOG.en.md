@@ -1,6 +1,1324 @@
 # Changelog
 Entries before 2.0.215 are available in the Chinese [CHANGELOG.md](CHANGELOG.md).
 
+## 2.0.269 — 2026-12-25
+
+## Summary
+
+Anthropic thinking signatures now have two independent controls: one for inbound requests and one for slot switches. By default, signatures are kept for normal requests and stripped when switching slots. This release also adds a VM list tree view by group pool and a reply translation mode that translates only the final turn.
+
+## Highlights
+
+- **Separate thinking signature controls for Anthropic**: inbound requests keep thinking signatures by default (`preserve_thinking_signatures` is on). A new, separate switch strips them on slot switches by default (`preserve_thinking_signatures_on_switch` is off). After a switch, later turns on the same slot keep only signatures that belong to the new slot. The settings page has separate “Do not strip / Strip” controls. When a signature error triggers an automatic retry, all signatures are still stripped and the request is retried once. (#5218)
+- **VM list tree view by group pool**: besides platform and node, administrators can now browse and schedule slots by scheduling group pool. Accounts in several pools appear under each of them, with a pool membership summary next to the details. Thanks to external contributor grain-lu. (#5210)
+- **“Final turn only” mode for Claude reply translation**: with the new optional `final_only` switch (off by default), tool-call turns are not translated. The Chinese translation is appended only after streaming completes for a turn that ends normally without tool calls, which avoids repeated translation delays in long tool loops. Thanks to external contributor grain-lu. (#5206)
+
+## Bug fixes
+
+- **Tooltips in request details and full-screen logs are no longer hidden**: tooltips and the decision chain popover in full-screen logs now appear above the details dialog and full-screen view. Thanks to external contributor MonchiLin. (#5212)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.269` (all-Rust panel and Rust request handling on all platforms, no Node or Go egress proxy) |
+| Base package | `payload-2026.12.25-kin-proxy-slot-gate-2.0.267` |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (included in the base package) |
+| Claude Code | `2.1.354` (latest upstream `2.1.358`) |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading restarts the control plane. There are no database changes, and CRAG, CRAGGemini and the base package are the same as in `v2.0.268`. When upgrading from `v2.0.268`, the Google host needs no action.
+
+- **Default handling of Anthropic thinking signatures has changed**: if `compatibility.preserve_thinking_signatures` was not explicitly disabled in the configuration before the upgrade, normal requests without a slot switch now **keep** thinking signatures by default. Signatures are still **stripped** by default when switching slots. To strip them everywhere as before, turn the option off after upgrading under Settings → Anthropic → Sessions → Thinking signatures.
+- **Upgrading from `v2.0.267` or earlier**: read the `v2.0.268` upgrade notes first, including the additional `install.sh prepare-gemini` run on the Google host.
+
+## 2.0.268 — 2026-12-25
+
+## Summary
+
+Risk control produces far fewer false bans: only a real upstream 400 can trigger one, ban logs are now structured, and error messages have fallbacks. The direct gateway on cluster nodes has moved to Rust `kin-proxy slot-gate`. Historical documents were archived, development tools were moved out of the image, and old Node contracts were cleaned up.
+
+## Highlights
+
+- **Cluster node access now uses Rust `kin-proxy slot-gate`**: the direct gateway that the control plane deploys to cluster nodes has moved from Go `kin-slot-gate` to Rust `kin-proxy slot-gate`, and the new base package `payload-2026.12.25-kin-proxy-slot-gate-2.0.267` is pinned. Node access containers are replaced automatically after the upgrade. Certificate fingerprints stay the same, so no re-pairing is needed. Rolling back to `v2.0.267` automatically restores the Go version. (#5200)
+
+## Bug fixes
+
+- **Fewer false blocks and bans in risk control**: only a real upstream HTTP 400 response can now trigger session or device bans and write refusal protection records. HTTP 200 with `stop_reason: "refusal"`, SSE error frames in mid-stream and HTTP 403/422 no longer cause bans of normal sessions and devices. Structured reasons are now recorded for bans and blocks along the whole path. Device ban messages with commercial wording enabled and the fallback for empty error messages were also fixed. (#5215)
+
+## Internal improvements
+
+- **Development tools moved out of the image build**: 75 development, load-testing and CI helper scripts moved from `scripts/` to `tools/` and are excluded through `.dockerignore`, reducing the control plane image by about 0.78 MB. (#5207)
+- **Archived documents and contract cleanup**: 199 historical design and migration documents moved to `docs/archive/` (#5205). Unused fields and placeholder scripts from the Node migration were removed from route contracts and permission checks (#5208). All active gates remain.
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.268` (all-Rust panel and Rust request handling on all platforms, no Node or Go egress proxy) |
+| Base package | `payload-2026.12.25-kin-proxy-slot-gate-2.0.267` (`kin-egress` is now Rust `kin-proxy` with `slot-gate`) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (included in the base package) |
+| Claude Code | `2.1.354` (latest upstream `2.1.358`) |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading restarts the control plane. There are no database changes, and CRAG and CRAGGemini need no action.
+
+- **Existing false bans**: this release only prevents new false bans. It **does not automatically clear** false ban records already stored in the database, such as `refusal_device_blocks` and `policy_device_cooldowns`. To unban affected devices, clean them up after the upgrade using the operations checklist.
+- **Cluster nodes**: after the upgrade, node access containers automatically switch from Go `kin-slot-gate` to Rust `kin-proxy slot-gate` without re-pairing. Long-lived connections through node access drop once while the container is recreated. If you roll back to `v2.0.267`, node access automatically returns to the Go version.
+- **Machines with a Google host, when upgrading a single container by changing its image**: `bin/kin-egress` in this release’s base package is a new build with `slot-gate` (`7,005,128` bytes, sha256 `8092dbaffc5b245cd2bab185e6d62c0a87521e19689370b36455c340367468ee`). After changing the image and restarting the control plane, run `install.sh prepare-gemini` on the host again, using `deploy/install.sh` from `v2.0.268` (make sure the host `VERSION` is `2.0.268`), to sync the Google host egress program. `install.sh upgrade` does this automatically.
+
+**Not tested in practice**
+
+- Automatic switching of node access was tested for upgrade, downgrade and rollback only on simulated nodes in WSL, not on real physical cluster nodes or an ARM64 control plane.
+- The false ban fix was checked with local unit tests and read-only analysis of production logs. Cleanup of existing records and downstream relay responses have not been tested with live traffic.
+
+## 2.0.267 — 2026-12-25
+
+## Summary
+
+All egress proxies now run on Rust, and the old Go code is gone. Slow, large requests no longer cause the standard kernel to restart the shared CLI by mistake. The mobile VM page is now a compact list with an option to return to the desktop version. Panel settings for all three providers are fully aligned with the Rust request flow.
+
+## Highlights
+
+- **Google hosts and ARM64 nodes now use the Rust egress proxy**: all egress goes through Rust `kin-proxy`. The Go egress proxy source and the `KIN_EGRESS_ENGINE` switch were removed. Leaving the setting in an old `.env` does not affect startup. (#5161, #5199)
+- **The mobile VM page shows only the list and can switch to the desktop version**: the top of the page shows an overview of status and remaining quota, with a “Needs attention only” filter. Switch to the desktop version and back at any time from the top bar or More → Appearance. (#5196)
+- **Daily image limits for Codex by account or slot**: the new global and per-slot `daily_image_limit` is unlimited by default. When the limit is reached, image requests automatically move to other accounts with quota. Normal conversations are unaffected. Thanks to external contributor Chen-AnJu. (#5006)
+
+## Bug fixes
+
+- **Slow, large requests no longer make the standard kernel restart the Claude CLI**: `cli-node` Claude slots now check liveness by write progress. A slot is considered stuck and restarted only after 10 consecutive seconds with no write progress, so a large request no longer takes down others on the same slot. (#5190, Refs #5107)
+- **OpenAI and WebSocket settings aligned**: saving OpenAI settings no longer silently clears WebSocket and inbound rate limiting configuration. The WebSocket switch is now read only from OpenAI provider settings and appears only on the OpenAI page. Controls that had no effect were removed. (#5195)
+- **Google (Gemini / AI Plan) settings aligned**: fixed code that still read old priority and session stickiness keys. Google AI Plan now strictly follows the proxy pool IPv6 switch, saved session settings are sent to the host automatically, prompt modes are unified, and dead fields were removed. (#5194)
+- **Anthropic, backup and control plane settings aligned**: changes to thinking display and the auto-compaction window are synced to the kernel immediately. Request body limit validation now matches the gateway cap. PostgreSQL `.tar.gz` backups are no longer mistaken for SQLite in the frontend. Client restrictions now use a three-state policy, and dead code was removed. (#5193)
+- **Gemini tool continuation isolation and final settlement**: tool-call batches changed or split by the client are now isolated to reduce mixing between sessions. Log details for normal 200 responses no longer show an error card by mistake. Thanks to external contributor DNAlec. (#5012)
+
+## Internal improvements
+
+- **New `slot-gate` subcommand in `kin-proxy`**: adds a Rust implementation of the direct gateway for cluster nodes. This release only adds the capability and does not change live behavior yet. (#5198)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.267` (all-Rust panel and Rust request handling on all platforms, no Node or Go egress proxy) |
+| Base package | `payload-2026.12.25-kin-kernel-kin-proxy-v1` (includes the new `kin-kernel` and Rust `kin-egress`) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (included in the combined base package) |
+| Claude Code | `2.1.354` (latest upstream `2.1.358`) |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading restarts the control plane. There are no database changes, and CRAG and CRAGGemini need no action.
+
+- **Machines with a Google host**: if you upgrade only by changing the image, run `install.sh prepare-gemini` on the host again to move the host egress proxy to Rust and update the scripts. `install.sh upgrade` does this automatically.
+- **The standard kernel fix for large requests takes effect only after slot kernels are synced**: restarting only the control plane does not replace processes already running in slots. `install.sh upgrade` and one-click panel upgrades sync them automatically. If you used `--no-sync-wrap`, set `KIN_AUTO_SYNC_WRAP=0` or deployed manually, call `POST /api/panel/wrap-cli/sync` with `{"restart":true}`. Slots that still use the old single-file mount need their containers recreated once. Concurrent requests in one container share a write channel, so other requests wait while a large one is written slowly.
+- **The Go egress proxy was removed**: `KIN_EGRESS_ENGINE` in an old `.env` is ignored and does not affect startup. From this release, release assets no longer include `kin-egress-linux-arm64` (31 assets in total).
+- **Upgrading from v2.0.264 or earlier**: read the v2.0.265 and v2.0.266 upgrade notes first.
+
+**Not tested in practice**
+
+- The new `kin-kernel` and `kin-egress` have not been run together in production, with real accounts, on 768 MiB low-memory machines or in a full package upgrade.
+- `kin-proxy slot-gate` was compared with the Go version only in a simulated environment and has not been enabled on real cluster nodes or an ARM64 control plane.
+- The daily Codex image limit and provider settings changes passed automated tests but have not been checked individually under real high-concurrency traffic.
+
+## 2.0.266 — 2026-12-25
+
+## Summary
+
+A single abnormal response no longer marks an OpenAI account as degraded. Execution slot, session seat and other settings changed in the web panel now actually take effect, and the panel shows current execution and queueing.
+
+## Highlights
+
+- **Execution and waiting slots shown in real time**: the panel shows the limit the scheduler is actually applying and the number of queued requests, and warns when the limit is lower than configured. (#5187)
+- **Claude reply translation (off by default)**: when enabled, a Chinese translation is added after Claude’s English reply. The original English is unchanged, and the added Chinese is removed automatically on the next turn. (#5016)
+
+## Bug fixes
+
+- **OpenAI accounts wrongly marked as degraded**: one hit used to be enough. Now at least 3 consecutive hits are required, and one normal response resets the count. Normal `gpt-6-astra` responses are no longer treated as a degradation signal. (#5188)
+- **Session seat changes had no effect**: these used to require a manual kernel reload. Now the kernel reloads once automatically when idle and is left alone while requests are running. (#5187)
+- **Requests hung when execution slots exceeded kernel capacity**: the limit is now capped at the number of requests the kernel can handle at once. Extra requests move to another account or join the queue. (#5187)
+- **Concurrency did not change after choosing a usage mode on the welcome page**: the choice now actually updates the concurrency of each plan. (#5187)
+- **Other settings and display fixes**: group pools with a single provider now follow that provider’s “Switch accounts when slow” setting. Kernel health checks run at the configured interval. If the panel fails to read data, it keeps the existing content instead of showing an error for the whole page. (#5187)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.266` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading restarts the control plane. There are no database changes, and CRAG and CRAGGemini need no action. When upgrading from v2.0.264 or v2.0.265, the Google host needs no action either.
+
+- **Some Claude slots reload once automatically**: kernels whose number of running slots differs from the settings each reload once when idle.
+- **Choosing a usage mode again on the welcome page changes concurrency**: it overwrites Claude and GPT concurrency edited manually in the plan table. Accounts with their own limits are unchanged. Nothing changes if you do not choose a mode again.
+- **The minimum degradation signal threshold is 3**: thresholds previously set to 1 or 2 are treated as 3 after the upgrade.
+- **Before enabling reply translation**: the reply pauses at the end of each English segment to wait for the translation. With default settings, this takes up to about 16 seconds per segment and 50 seconds per request, and streaming replies hold their execution slot during that time. Reply content is sent to the translation service you configure.
+- **Upgrading from v2.0.264 or earlier**: read the v2.0.265 upgrade notes first. Google AI Plan configuration that was already lost must be entered again.
+
+**Not tested in practice**
+
+- Reply translation has not been run end to end with a real account and a real translation service.
+- Execution slots and automatic reload have not been tested with a real CRAG kernel or in production, only compared using a simulated kernel.
+
+## 2.0.265 — 2026-12-25
+
+## Summary
+
+Fixed several problems that made requests fail continuously: saving routing settings no longer loses the Google AI Plan login configuration, and some Claude slots are no longer mistaken for Codex. If you use Google AI Plan, read the upgrade notes first.
+
+## Highlights
+
+- **New Docker slots on amd64 pull images automatically**: a missing local image no longer causes an immediate error. If the pull fails, the message gives the image name and the reason. The first creation may take a few minutes to download. (#5182, Refs #5073)
+
+## Bug fixes
+
+- **Saving routing settings lost the Google AI Plan configuration**: saving any routing setting in the panel used to delete its OAuth configuration without warning, and all requests returned 502 once the token expired. The configuration is now preserved. (#5183, Refs #5090)
+- **Claude slots mistaken for Codex**: Claude slots with leftover Codex fields kept returning 502. They are now recognized correctly. (#5180)
+- **Invalid request content affected Codex accounts**: an unsupported file, for example, could disable an account for about 30 seconds. The error is now returned directly to the user. (#5176)
+- **Requests failed after waiting about 30 seconds when the original slot was full**: if the scheduling configuration keeps changing during the wait, the request now goes to a free slot, or queues for up to the “Max wait” if there is none. (#5181, Refs #5170)
+- **“Repair automatically on signature errors” did not work**: the official error text was not recognized. Now old thinking content is removed and the request is retried once. The switch is still off by default. (#5167)
+- **Inaccurate slot process cleanup**: repeating the initial setup of a Docker slot no longer leaves an extra resident process, and an outdated process ID no longer stops an unrelated process. (#5135, #5168)
+- **Migration and rollback of old SQLite installations**: if the target PostgreSQL already contains data, the process stops before the service is shut down. An empty WAL file no longer blocks rollback. Without a terminal, the migration steps are printed instead of exiting midway with an error. (#5177, #5175, #5178, #5169)
+
+## Internal improvements
+
+- Fixed two intermittent test failures. (#5174, #5179)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.265` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **⚠️ Google AI Plan configuration that was already lost is not restored automatically**: after upgrading, open the Google AI Plan page. If the OAuth configuration is empty, enter it again.
+- Upgrading restarts the control plane. There are no database changes, and CRAG and CRAGGemini need no action. When upgrading from v2.0.264, the Google host needs no action either.
+- **Settings cannot be saved if the routing configuration file is damaged**: it is no longer overwritten as if it were empty. Repair the file first.
+- **Machines still on SQLite that upgrade through scheduled tasks or scripts**: add `--keep-sqlite` to stay on SQLite. Otherwise the upgrade stops and prints the migration steps.
+
+**Not tested in practice**
+
+- Preservation of the Google AI Plan configuration has not been tested with a real account or under concurrent load.
+- The slot waiting fix has not been tested during live proxy probes or with real Redis concurrency.
+- Automatic image pulls have not been tested with large images from GHCR or on ARM64 and KVM hosts.
+
+## 2.0.264 — 2026-12-25
+
+## Summary
+
+On machines with many accounts, the Google host, machine list and billing page are faster. Several false blocks were also fixed: official hooks were rejected when “Claude Code only” was enabled, and background requests sent automatically by clients could get normal users banned.
+
+## Highlights
+
+- **Google host stalls less**: with many accounts, list reads, account refreshes and health checks used to wait for each other. Most of this work no longer uses the same lock. Takes effect only after the Google host is updated. (#5146)
+- **Faster machine list and billing page**: with many machines and proxies, all proxies are no longer scanned again for every machine, and billing queries cost less. (#5149)
+- **Early warning when connections are running out**: a notification is sent, at most once an hour, when the gateway has more than 60% of its open file limit in use. When one side of a remote slot connection closes and the other is silent for 10 minutes, the connection is reclaimed instead of being held indefinitely. (#5144)
+
+## Bug fixes
+
+- **Official hooks blocked by mistake**: with “Claude Code only” enabled, prompt hooks and `/goal` stop checks from the official client were rejected with 403. They now pass. (#5164)
+- **Background requests could get users banned**: upstream refusals of requests Claude Code sends automatically, such as action summaries and “while you were away” recaps, no longer count toward session and device bans. Applies only to verified official clients. (#5074)
+- **Endless retries for Google accounts with expired authorization**: accounts that clearly need reauthorization now stop and wait for you instead of retrying every minute. (#5142)
+- **Inaccurate Google account status**: banned accounts and accounts awaiting verification used to appear as “Reauthorization required”. They are now shown separately. (#5143)
+- **Refusal errors state the reason**: the new `details.blocked_by` field in the response shows whether the block came from the device, the session, similar content or the upstream. (#5145)
+- **Old databases missed during upgrades**: installations with a custom SQLite location in `KIN_DB_PATH` that have not been migrated are now stopped before any changes are made, instead of starting with an empty database. (#5162)
+- **Blue-green scripts were not updated**: when an image-based blue-green deployment is upgraded with the one-line script, the scripts in `deploy/bluegreen/` are now replaced too. The originals are backed up as `.bak`. (#5171)
+
+## Internal improvements
+
+- Removed unused code. Database-related tests now actually run in CI checks. (#5156, #5154)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.264` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading restarts the control plane. There are no database changes, and CRAG and CRAGGemini need no action.
+
+- **Update the Google host as well**: if you upgrade from the panel or change the image manually, update the host separately. This restarts the Google host and interrupts Google requests in progress. The panel’s upgrade result includes the command.
+- **Check first if `.env` still contains `KIN_DB_PATH`**: if the old file it points to still exists and PostgreSQL is not configured, the new version refuses to start. Make sure the data is already in PostgreSQL, then remove `KIN_DB_PATH`.
+- **If you modified the blue-green scripts**: after upgrading, merge your changes from the `.bak` files into the new versions. Site-specific settings in the `bluegreen/` directory are not changed.
+- **Upgrading from v2.0.261 or earlier**: this also includes the egress proxy replacement from v2.0.262. See the upgrade notes for that version.
+
+**Not tested in practice**
+
+- The Google host changes have not been run on a real host.
+- The `KIN_DB_PATH` check and blue-green script update have not been tested by upgrading a real container or a real blue-green deployment.
+- The Google host sometimes returns only a generic authorization failure. Such accounts still retry every minute without a reauthorization prompt.
+
+## 2.0.263 — 2026-12-25
+
+## Summary
+
+The overview, statistics, cluster, import, settings and other pages opened from “More” on a phone now have a mobile layout, so tables no longer need sideways scrolling. After a panel upgrade, you are told directly if the Google host has not been updated and given the command.
+
+## Highlights
+
+- **Remaining pages adapted for mobile**: tables became cards, and buttons are larger and easier to tap. Long pages such as overview, statistics, import and Wrap have a row of buttons at the top for jumping to a section. The desktop version looks the same. (#5126)
+- **Reminder to update the Google host after an upgrade**: a panel upgrade replaces only the control plane. The upgrade result under Settings → Version now shows whether the Google host is still on an old version and gives a command to copy. It is only a reminder; nothing runs automatically. (#5155)
+
+## Bug fixes
+
+- **Save button hidden on the mobile settings page**: “Discard” and “Save” used to be covered by the bottom navigation and can now be tapped normally. (#5126)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.263` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading restarts the control plane. There are no database or configuration changes, and CRAG and CRAGGemini need no action.
+
+- **Upgrading from v2.0.261 or earlier**: this also includes the egress proxy replacement from v2.0.262. Each proxy still running the old program drops its connections once for about 1–2 seconds. If you change the image manually, one extra step is required; see the v2.0.262 upgrade notes.
+- **Machines without a Google host**: the new reminder does not appear.
+
+**Not tested in practice**
+
+- The mobile version was viewed only in Chrome’s mobile mode on a computer with mock data, not on a real phone, in Safari or with a real server.
+- The Google host reminder has not been verified by performing a panel upgrade on a real machine, and its actual layout has not been checked.
+
+## 2.0.262 — 2026-12-25
+
+## Summary
+
+Egress proxies still running an old program are now replaced automatically when you upgrade with the one-line script, the panel or blue-green deployment. Account status in OpenAI degradation detection is now an easy-to-read list.
+
+## Highlights
+
+- **Old egress proxies are replaced automatically**: running egress proxies used to keep the old program after an upgrade, including the old Go version, and missed new fixes. Upgrades through the one-line script, the panel or blue-green deployment now replace them one at a time with the current program, checking that each forwards traffic before moving on. Proxies already on the new program are left alone. Changing the image manually requires an extra step; see the upgrade notes. (#5124)
+- **Clearer account status in degradation detection**: Plugins → OpenAI degradation detection → Slot probe status now has one row per account with the conclusion, its basis, the probe time and the latest action. No sideways scrolling is needed, and a click opens full details. It also works on phones. (#5157)
+
+## Bug fixes
+
+- **Proxy program lost after failed Google host maintenance**: a maintenance task that failed midway could delete the proxy program in use. The copy from before the task started is now restored. (#5153)
+
+## Internal improvements
+
+- **Removed unused Google host operations**: account login, conversations and inference are unaffected. (#5136)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.262` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading restarts the control plane. There are no database or configuration changes, and CRAG and CRAGGemini need no action.
+
+- **Egress proxies disconnect once**: each proxy still running the old program disconnects once during the upgrade, for about 1–2 seconds in tests, and requests passing through it are interrupted. Proxies are replaced one at a time. Upgrade during a quiet period.
+- **Changing the image manually does not replace proxies**: if you change the image tag yourself and recreate the container, call `POST /api/panel/proxies/refresh-helpers` once as an administrator after the upgrade. The endpoint returns 200 even when a replacement fails, so check `data.ok` and `data.items` in the response.
+- **With the one-line script or the panel, a failed proxy replacement counts as a failed upgrade**: the process stops at the first proxy that does not work after replacement, leaves the rest unchanged and names it in the report. Check that proxy, then upgrade again. Old proxies that were already failing before the upgrade do not count as failures.
+- **Blue-green deployments**: install the new `deploy/bluegreen/bg-deploy.sh` first; only then are proxy replacement results written to the deployment log. A failed replacement does not make the deployment fail, so check the log afterwards.
+- **Proxies pinned to Go are not replaced**: machines with `KIN_EGRESS_ENGINE=go` stay as they are and only get a reminder in the report.
+- **Rolling back**: proxies that were already replaced keep running the new program and are unaffected.
+
+**Not tested in practice**
+
+- Automatic proxy replacement was tested on a separate test host with a mock upstream, not on production servers or with real proxies.
+- Egress proxies on cluster nodes are not covered this time. They are replaced only when the VM is recreated.
+- The new degradation detection list was viewed only in a browser with sample data, not with a real server or on a real phone.
+
+## 2.0.261 — 2026-12-25
+
+## Summary
+
+When all accounts are busy or temporarily unavailable, requests now queue first. Only if no place becomes available do they return 429 “Account pool overloaded, try again later”. Internal scheduling errors are no longer passed to callers.
+
+## Highlights
+
+- **Requests queue when no execution slot is free**: in some cases requests used to skip the queue, or wait only until the cooldown ended and then fail. They now always queue for up to the “Max wait” in settings. Custom account pools use “Slot wait when the whole pool is full” from the pool editor. Cases where waiting cannot help, such as disabled accounts or unsupported models, still return immediately. (#5134)
+- **One error for a busy account pool**: callers could receive `503 no eligible available node in pool`, 503 `pool_capacity_exhausted`, 529 and other errors with internal details. Now they always get 429 `pool_overloaded` “Account pool overloaded, try again later” with a `Retry-After` of 1–60 seconds. (#5134)
+
+## Bug fixes
+
+- **Busy slots restarted by mistake**: a local slot under high concurrency that briefly failed to answer health checks could be restarted at once, dropping its requests. It is now restarted only after three consecutive timeouts. A process that has actually exited is still handled in the same round. A slot that is truly stuck takes about a minute longer to restart. (#5148)
+- **Egress stayed down after the upstream proxy recovered**: proxy processes with a single egress could take up to about 5 minutes to work again after the upstream proxy reconnected, and needed a process restart if they had received a 407. They now recover within a second. Egress processes already running are not replaced automatically by the upgrade; the fix applies after that egress is recreated. (#5125)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.261` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading only requires a control plane restart. There are no database or configuration changes, and slots do not need restarting.
+
+- **Callers see different error codes**: clients that used 503 or 529 to decide when to switch or disable a channel now receive 429. Check your retry rules.
+- **Configuration-related rejections also appear as overload**: rejections caused by key scope, manual disabling or model allowlists return the same 429. These do not resolve on their own, so check the original error code in the request log. A model that no node in the pool supports still returns 404.
+- **Status codes in request logs**: some records still show the internal 503, which differs from the 429 the caller received.
+- **Upgrading from v2.0.259 or earlier**: read the [v2.0.260 upgrade notes](https://github.com/dofastted/vm2api/releases/tag/v2.0.260) first.
+
+**Not tested in practice**
+
+- At release time, this version had not been verified on production servers or with a real upstream.
+- Queueing and error responses have only automated tests. WebSocket egress has no dedicated test case.
+
+## 2.0.260 — 2026-12-25
+
+## Summary
+
+You can now set in the panel how many requests each API channel handles at once, instead of a fixed 20. OpenAI accounts that move to a plan with only a weekly quota are no longer blocked by the old 5-hour quota.
+
+## Highlights
+
+- **Configurable concurrency limit for API channels**: each channel used to be fixed at 20 concurrent requests and 20 active sessions. You can now set a “Concurrency limit” (1 to 1024) for each channel on the “API” page. One value controls both requests and sessions, and no restart is needed after saving. Channels you have not changed stay at 20, and extra requests are queued. (#5132)
+- **Selectable audio for OpenAI degradation detection**: the plugin has a new “Test audio” tab with minimal, digits or your own upload. Digits remains the default. Custom audio must be 16-bit PCM WAV, 0.5 to 20 seconds long and at most 4 MB, and requires the correct answer. (#5131)
+- **Evidence retention time and size in the panel**: Settings → Log retention has a new “Evidence files” group for refusal event retention days, session snapshot retention days and total size. New values apply from the next cleanup, which runs every 10 minutes. (#5115)
+
+## Bug fixes
+
+- **OpenAI accounts still refused requests after a plan change**: if an account used up its 5-hour quota and then moved to a weekly-only plan, the old 100% kept blocking it until the original reset time. Once an official query confirms that only a weekly quota remains, the old value is cleared immediately without a restart. (#5133)
+- **One damaged continuation record caused 503**: when continuing a conversation with tool calls, a damaged record used to return 503. It is now isolated and the rest is restored as usual. Each continuation also performs 6 fewer forced disk writes. (CRAG 6.0.46)
+- **A disabled authentication method was still labeled “Pay-as-you-go”**: “API Key” for Google VMs is now marked as disabled. Use API channels instead. (#5115)
+
+## Internal improvements
+
+- **Lower database load for many concurrent requests on one key**: quota deductions are committed in batches, and requests with large contexts are parsed and scanned less often. If Redis does not respond in time, the state is verified before deciding, so slots are not taken twice. (#5129)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.260` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.46` (`payload-2026.12.25-crag-6.0.46`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+Upgrading restarts the control plane and automatically runs one database migration (066), which adds a “Concurrency limit” field to API channels and sets existing channels to 20. It only adds a field, does not alter existing data and requires no configuration changes.
+
+- **Update CRAG**: updating to 6.0.46 restarts Claude slots. CRAGGemini needs no action.
+- **Upgrading from v2.0.257 or earlier**: read the [v2.0.258 upgrade notes](https://github.com/dofastted/vm2api/releases/tag/v2.0.258) first. After startup, the new version automatically deletes old evidence, which cannot be recovered. Decide how long to keep it before upgrading.
+- **If you added your own migrations to the database**: the repository has no migration 065; it was skipped intentionally. Check the migration records in your database before upgrading.
+- **Rolling back**: channel concurrency limits return to a fixed 20. The new database field does not affect older versions.
+
+**Not tested in practice**
+
+- None of the changes in this release have been verified on production servers or with a real upstream.
+- Channel concurrency limits were tested with a real gateway and mock channels. ARM64 and synchronization across instances were not tested.
+- Clearing the old quota after a plan change was tested only with constructed official responses, not by changing the plan of a real account.
+- “Minimal” audio is judged by the input token count returned by the upstream. The new code has not been tested with a real account. If the upstream changes how it counts, the result will be “Test not completed”.
+- Batched quota commits were tested against real PostgreSQL 18 but not load-tested. No specific performance gain is promised.
+- The cost of fewer disk writes in CRAG 6.0.46: the most recent continuation records may be lost if the whole machine loses power or the VM is killed. A crash of the process itself has no such effect.
+
+## 2.0.259 — 2026-12-25
+
+## Summary
+
+Claude accounts are no longer disabled by mistake while refreshing credentials. Group pools can be changed directly on the VM page, and very large requests are less likely to time out on low-end machines. **If you are upgrading from v2.0.257 or earlier, read the v2.0.258 upgrade notes first: that version automatically deletes old evidence, which cannot be recovered.**
+
+## Highlights
+
+- **Change group pools directly on the VM page**: you used to have to look for each pool on the group pool page. Administrators can now open the slot drawer and click “Assign group pools” under “Scheduling and slots” to add or remove the slot. Removal asks for confirmation. (#5106)
+- **Translation direction by account or key in the translation plugin**: you can set the direction, or turn translation off, for individual Claude accounts or inbound keys. Later requests in the same conversation reuse translations already sent instead of translating again. Converting Chinese numerals to Arabic numerals is no longer mistaken for an error. (#5104)
+
+## Bug fixes
+
+- **Claude accounts permanently disabled while refreshing credentials**: if a request sent before the refresh returned 401 slightly late, the whole slot used to be disabled permanently and could only be restored manually. This no longer happens. Slots are still disabled if the new credentials are really invalid. (#5064)
+- **Accounts selected while editing a group pool were not saved**: the panel reported success, but the accounts were not added. They are now actually saved. (#5100)
+- **Very large requests often timed out on low-end machines**: x86 machines with weaker CPUs now read requests of tens of megabytes faster, reducing “native stdin write blocked for 10s” errors. Timeouts are still possible under extreme congestion. ARM64 is unchanged. (#5092)
+- **Accounts penalized when a reply was refused midway**: a usage policy refusal in the middle of a reply used to be recorded as an upstream failure and counted against the account. The log now shows that it was a refusal and why, and the account is not penalized. (#5119)
+- **Slot diagnostics wrongly reported the egress proxy as not running**: in default installations the egress proxy is a separate container and was reported as a missing process. The actual state is now shown, with only a warning if it cannot be determined. (#5109)
+- **Simplification and cleanup**: removed data plane switches that had long been permanently on, and the scheduler’s Unix socket interface. (#5114, #5117)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.259` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.45` (`payload-2026.12.24-crag-6.0.45`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+When upgrading from v2.0.258, there are no database or configuration changes, and CRAG and CRAGGemini need no update. Upgrading restarts the control plane.
+
+- **Upgrading from v2.0.257 or earlier**: read the [v2.0.258 upgrade notes](https://github.com/dofastted/vm2api/releases/tag/v2.0.258) first, especially the part about automatic deletion of old evidence. Decide how long to keep it before upgrading.
+- **Claude slots already disabled by mistake**: the upgrade does not restore them. Restore each one manually in the panel.
+- **If the translation plugin is already enabled**: translations are reused after the upgrade even without rules. They are stored in plain text in the cache Redis and deleted after 14 days without use.
+- **Rolling back with translation rules by account or key**: turn off the translation plugin first. Older versions do not recognize these rules, so content marked “Do not translate” would also be sent to the translation service.
+- **If your scripts connect to `data/run/scheduler*.sock`**: this interface was removed; use the gateway’s TCP port instead. Old `scheduler*.sock` and `scheduler*.cap.json` files in the directory are not cleaned up automatically, and the latter contain old tokens. Delete them once you are sure you will not roll back.
+- **If you check program files manually**: the CLI in the x86 image is a modified version and grew from about 28 MB to about 38 MB. Running `fetch-payload --check` manually in a deployed directory reports a mismatch, which is expected.
+
+**Not tested in practice**
+
+- None of the changes in this release have been verified on production servers or with a real upstream.
+- The credential refresh time reaches the scheduler with a delay. If the 401 arrives earlier, the slot may still be disabled.
+- The improvement for very large requests has only been simulated, not run with real requests on low-end machines.
+- Two administrators editing the same group pool at the same time may overwrite each other’s changes.
+- The translation plugin has not been run in an environment with two separate Redis deployments.
+- After removal of the scheduler socket interface, blue-green upgrade and rollback were only checked in code, not actually run.
+
+## 2.0.258 — 2026-12-25
+
+## Summary
+
+Phones now have a dedicated portrait interface. The request body limit set in the web panel now applies to both CRAG and CRAGGemini, up to 128M. **This release starts deleting old evidence files automatically. They cannot be recovered, so read the upgrade notes before upgrading.**
+
+## Highlights
+
+- **Portrait interface for phones**: the panel now has bottom navigation on phones. After login you first see “To-do”, a list of machines that need attention. Five pages were redesigned for phones: To-do, VMs, Logs, Keys and More. The desktop version is unchanged. Overview, statistics, settings, import and other pages are not adapted yet; they open, but some tables are cut off and buttons are small. (#5094)
+- **Request body limit follows the web setting**: with a limit above 64M in the web panel, CRAG and CRAGGemini still rejected requests over 64M. The limit now goes up to 128M and applies to new requests as soon as it is saved. Requires CRAG 6.0.45 and CRAGGemini 0.6.62. (#5096, #5116)
+- **Automatic evidence cleanup**: retention days did not actually work before, and files kept growing. They are now cleaned up by age and total size. See the upgrade notes for the rules. (#5103)
+- **No more repeated notifications**: each state of an account is reported only once and is not resent after flapping, restarts or upgrades. Account pool alerts and recoveries no longer alternate endlessly, and the error rate no longer includes the caller’s own errors. With “Skip the digest when all is well” on (the default), periodic summaries are no longer sent. (#5121)
+- **The prompt page keeps only switches that take effect**: removed template text and persistent constraints that could be edited and saved but were never sent upstream. The preview now shows what is actually sent. Saved configuration is not deleted, and outgoing requests are unchanged. (#5095)
+- **Google environments no longer support API keys**: they could be created, but their requests could not be sent. New ones can no longer be created, and existing ones are disabled. To use a Gemini API key, use an API channel with the Gemini protocol. (#5091)
+
+## Bug fixes
+
+- **All Google accounts suddenly unavailable**: saving Claude reset state changed the permissions of the data directory, so the Google host could not read authorization files. Permissions are no longer changed. (#5093)
+- **Google account list would not open**: one disabled account without a proxy caused an error for the whole list. It now opens normally, and such accounts are marked “Not bound”. (#5101)
+- **“Shut down automatically” still shown after a Claude organization recovered**: after renewing and starting the machine again, the old notice remained and scheduled probes skipped the machine. It is now cleared automatically once an official quota query confirms that the same account and organization have recovered. Scheduling you turned off manually is not turned back on. If the account or organization changes during the query, you are asked to query again. Also, if a manual quota query officially confirms that the organization is disabled, scheduling stops just as after a probe, and the countdown starts if automatic shutdown is on. (#5098)
+- **Degraded OpenAI accounts treated as normal**: the check used to send only a short silence, which degraded accounts could also pass. It now sends speech reading out digits, and only an account that hears them correctly is considered normal. Audio errors, rate limiting and exhausted quota are no longer recorded as degradation. (#5111)
+- **Machines on nodes refreshed credentials through the wrong egress**: machines bound to a node’s local egress now refresh credentials from that node. If the node is disconnected, a clear error is returned instead of connecting directly from the control plane. (#5085)
+- **Upgrades of blue-green deployments and installations with custom container names exited with an error**: `install.sh upgrade` could not find the control plane container and now can. You must upgrade with the new `install.sh` for this to work. (#5108)
+- **Very old deployments kept using the old Go proxy**: installations from v2.0.64 or earlier that were later upgraded only through the panel now switch to the default Rust proxy. See the upgrade notes for the effects. (#5087)
+- **OpenAI accounts with an exhausted 7-day quota were still used by tests**: tests targeting a specific account did not check the 7-day quota, and some of these accounts were shown as normal. Tests are no longer sent to them. The panel shows “7-day quota exhausted” and the recovery time, and the account recovers automatically when it is due. Accounts with usable extra credits work as usual. (#5113)
+- **Codex videos uploaded to another account**: the upload did not know which conversation the video belonged to and could go to a different account. It now prefers the account used by the current conversation and switches only if that account is unavailable. Failed video requests are also logged to help find the cause. The local script must be updated; see the upgrade notes. (#5120)
+- **Simplification and cleanup**: the host no longer needs Node, the scheduler is no longer packaged separately, and outdated messages, documents and unused code were removed. (#5078, #5079, #5080, #5084, #5086, #5088, #5089, #5099, #5102, #5110, #5112)
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.258` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.45` (`payload-2026.12.24-crag-6.0.45`, x86 package only) |
+| CRAGGemini | `0.6.62` (`payload-2026.12.24-gemini-0.6.62`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+There are no database changes when upgrading from v2.0.257. The upgrade restarts the control plane, and updating CRAG restarts Claude VMs, so conversations in progress may be interrupted. Upgrade during a quiet period.
+
+- **Decide first whether to keep old evidence**: the first cleanup starts about 15 seconds after the upgrade and then runs every 10 minutes. Deleted files cannot be recovered, even by rolling back.
+  - Default rules: refusal and authentication evidence is kept for 30 days and session snapshots for 7 days (30 days if held). If the total exceeds 10 GB, the oldest files are deleted first regardless of age. Pinned evidence is not deleted.
+  - To keep evidence longer, add the following to `config/routing.json` **before upgrading**; it cannot be changed in the panel. Adjust the numbers as needed:
+
+    ```json
+    "evidence": {
+      "refusal_retain_days": 90,
+      "snapshot_retain_days": 30,
+      "max_total_mb": 30720
+    }
+    ```
+
+    Allowed ranges: `refusal_retain_days` 1 to 365, `snapshot_retain_days` 1 to 30, `max_total_mb` 64 to 1048576. If a value is invalid, the entire cleanup is skipped and only a log message is written. If you change this after upgrading, restart the control plane immediately, or saving settings in the panel will overwrite it.
+  - If several machines have their own data directories but share one database, do not upgrade yet: cleanup may delete other machines’ evidence records by mistake.
+- **Regular deployments**: upgrade with the command below. It also updates CRAG and the Google host components.
+
+  ```bash
+  curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+  ```
+
+- **If you upgrade from the panel or by blue-green switching and have Google accounts**, also run the command below after upgrading. It restarts the Gemini host. Replace `/opt/vm2api` with your actual deployment directory.
+
+  ```bash
+  curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- prepare-gemini --dir /opt/vm2api
+  ```
+
+- **To use requests over 64M**: update CRAG to 6.0.45, and update CRAGGemini to 0.6.62 in the panel. Without the update, the 64M limit still applies. The total size of requests CRAG receives at the same time cannot exceed 1/8 of available memory, up to 256M, so a single 128M request needs about 1G of free memory. VMs with little memory will still reject it.
+- **Blue-green deployments**: before upgrading, replace the scripts and `compose.bluegreen.yml` in `deploy/bluegreen/` with the ones from this release; `install.sh` does not update them. Otherwise, a later rollback to v2.0.253 in Node mode will fail to start.
+- **Installations from v2.0.64 or earlier upgraded only through the panel**: when you restart a VM, change its proxy or change proxy settings after the upgrade, the Go proxy is replaced with the Rust proxy and connections drop once. The Rust proxy has a known issue: it recovers slowly after the upstream proxy disconnects, taking up to about 5 minutes, and needs a process restart if the upstream returned an authentication failure. If your upstream proxy is unstable, add `KIN_EGRESS_ENGINE=go` to `.env` before upgrading to keep the Go proxy, and remove it once the next release fixes the issue.
+- **To keep receiving periodic summaries**: turn off “Skip the digest when all is well” under Settings → System → Notifications. It is on by default, and from this release no periodic summaries are sent while it is on. Problems are still reported separately.
+- **If you use the Codex video MCP**: the script runs on users’ own computers and is not updated with the server. Each user should download it again and restart Codex. If it is installed elsewhere, change the path after `-o`. Uploads still work without the update, but do not follow the current conversation’s account.
+
+  ```bash
+  curl -fLsS https://raw.githubusercontent.com/DISokolov/vm2api/main/scripts/codex-video-mcp.py -o ~/.codex/codex-video-mcp.py
+  ```
+
+- **If you use OpenAI degradation detection**: accounts wrongly considered normal are not retested automatically. Check them one by one in the panel. Healthy accounts no longer take part in scheduled or manual batch checks, and the “Manual full test” button is now “Manual batch test”.
+- **If Google accounts are already unavailable**: if the data directory permissions were changed to 700, the upgrade does not restore them. Run `chmod 711 <deployment directory>/data` manually.
+- **Upgrading from v2.0.255 or earlier**: read the [v2.0.256 upgrade notes](https://github.com/dofastted/vm2api/releases/tag/v2.0.256) first.
+- **Rolling back**: set `VM2API_IMAGE_TAG` in `.env` back to `v2.0.257` and recreate the container. The database needs no action. Deleted evidence is not restored, and disabled Google environments with API keys return to scheduling.
+
+**Not tested in practice**
+
+- The mobile interface was tested only in Chrome’s mobile mode with mock data, not on a real phone, in Safari or with a real backend.
+- Large requests were tested only with real CRAG and a mock upstream. CRAGGemini has not handled large requests with a real Google account.
+- Blue-green upgrade and rollback worked in WSL with the v2.0.256 and v2.0.257 images. ARM64, cluster nodes and switching with long-lived connections were not tested.
+- The egress IP of credential refreshes through a node has not been confirmed with a real node and account.
+- The audio and prompt of the new OpenAI degradation check were validated with two normal and two degraded accounts, but the new code itself has not run in production.
+- Handling of an exhausted OpenAI 7-day quota has only automated tests and has not been checked in a browser or in production.
+- Sending videos to the current conversation’s account was tested only with a mock service, not with real Codex through a production gateway.
+- Notification deduplication has automated tests based on the order of production notifications. The actual reduction can only be measured after release.
+- Detection of recovered Claude organizations was tested only with simulated official responses, not with a real account that was disabled and later restored.
+
+## 2.0.257 — 2026-12-24
+
+## Summary
+
+The local Codex video MCP reports progress throughout large uploads and retries automatically after a disconnect. With many Google accounts, the list refreshes about every 5 seconds. Account status in Telegram notifications now matches the “VMs” page. **If you use the video MCP, you must also update the script on your own computer after upgrading; see the upgrade notes.**
+
+## Highlights
+
+- **Telemetry of KVM VMs on nodes follows the panel setting**: CRAG KVM VMs on cluster nodes without a machine profile never reported telemetry before. The panel switch now decides, and the VM’s own system identity is reported. If the switch is already on, reporting may start right after the upgrade; see the upgrade notes. (#5071)
+- **Removed code kept for Node**: deleted the Node reverse proxy, route ownership and related settings from Rust. Live behavior is unchanged. (#5062, #5063, #5069)
+
+## Bug fixes
+
+- **Video uploads were easily interrupted**: uploads now use TCP keepalive and report progress to Codex every 5 seconds. After a disconnect or temporary upstream error, the upload restarts from the beginning, up to 4 times. There is no total time limit while data is moving; the upload is abandoned only after 300 consecutive seconds without progress. Videos still go directly from the user’s computer to the official service, bypassing the gateway. (#5072)
+- **List refreshed slowly with many Google accounts**: seat data that changed every second kept postponing the refresh. Both pages now refresh about every 5 seconds, and the Google tab on the “VMs” page no longer waits for other platforms to load. (#5076)
+- **Inaccurate account status in Telegram notifications**: (#5065)
+  - Bans are no longer reported as “Revoked”. Banned, revoked and needing manual action are shown separately.
+  - A ban from several days ago no longer counts as “New problems today” every day.
+  - Each VM is counted once in the daily report. If a VM shuts down automatically after its account becomes invalid, no additional offline alert is sent.
+  - Disk usage shows the real value instead of always 0%.
+
+## Component versions and default architecture
+
+| Component | Version / status in this release |
+|---|---|
+| vm2api | `v2.0.257` (all-Rust panel and Rust request handling on all platforms, no Node) |
+| CRAG | `6.0.44` (`payload-2026.12.24-crag-6.0.44`, x86 package only) |
+| CRAGGemini | `0.6.61` (`payload-2026.12.24-gemini-0.6.61`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+The bundled components are the same as in v2.0.256.
+
+## Upgrade notes
+
+When upgrading from v2.0.256, there are no database or configuration changes, and kernels need no update. The upgrade restarts the control plane and may interrupt conversations in progress. Upgrade during a quiet period.
+
+- **If you have Google accounts**: the host component version must be upgraded too. Otherwise the settings page shows “Host components need an update” and refuses to install or repair CRAGGemini.
+  - The command below upgrades vm2api together with the host components:
+
+    ```bash
+    curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+    ```
+
+  - If you upgrade from the panel or by blue-green switching, also run the command below afterwards. It restarts the Gemini host, so choose a quiet period. Replace `/opt/vm2api` with your actual deployment directory.
+
+    ```bash
+    curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- prepare-gemini --dir /opt/vm2api
+    ```
+
+- **If you use the Codex video MCP**: the script runs on users’ own computers and is not updated with the server. Each user must complete three steps:
+  1. Download the script again, replacing the old file. The command uses the default location from the documentation; change the path if yours differs:
+
+     ```bash
+     curl -fLsS https://raw.githubusercontent.com/DISokolov/vm2api/main/scripts/codex-video-mcp.py -o ~/.codex/codex-video-mcp.py
+     ```
+
+  2. In `~/.codex/config.toml`, under `[mcp_servers.vm2api_video]`, change `tool_timeout_sec` from `320` to `1800`. Otherwise Codex will still abort large files early.
+  3. Restart Codex.
+- **If you have CRAG KVM VMs on cluster nodes**: to avoid reporting telemetry, turn it off in the panel before upgrading.
+  - Regular 9p VMs: if the running kernel is 6.0.27 or newer, telemetry follows the panel setting as soon as you upgrade. With older kernels, it is enabled only after the VM restarts.
+  - VMs with a custom erofs image: telemetry returns to off after every restart.
+- **Upgrading from v2.0.255 or earlier**: read the [v2.0.256 upgrade notes](https://github.com/dofastted/vm2api/releases/tag/v2.0.256) first.
+- **Rolling back**: set `VM2API_IMAGE_TAG` in `.env` back to `v2.0.256` and recreate the container. The database and Google host components need no action.
+
+**Not tested in practice**
+
+- Upload retries after a disconnect were tested only locally with a mock service. No large files have been uploaded to the official service with real Codex.
+- Google list refresh was tested only with mock data (up to 120 accounts), not measured with real accounts.
+- Telegram notifications have only automated tests. Daily reports and alerts sent in production have not been checked.
+- Telemetry of KVM VMs on nodes was tested offline with the released 6.0.44 kernel, not on a real cluster node.
+
+## 2.0.256 — 2026-12-24
+
+## Summary
+
+Streaming image generation with standard keys now returns images and bills correctly. Temporary Gemini overload or interrupted streams no longer disable the whole account, and self-signed Gemini payloads keep working after an upgrade. **If a machine has Google accounts, read the upgrade notes below before upgrading.**
+
+## Highlights
+
+- **Smoother logs page**: less jitter when scrolling and refreshing, and faster queries. Hovering over the table no longer pauses refresh. Thanks to @DNAlec. (#5008, #5010)
+- **Telemetry switches apply immediately**: after you change a switch in the panel, running CRAG VMs follow it without a kernel restart. See the upgrade notes for exceptions. (#5066)
+- **No more Node code in the repository**: the old code remains only on the `legacy-node` branch. (#5051)
+
+## Bug fixes
+
+- **Streaming image generation with standard keys logged as failed and not billed**: when the upstream returned a single JSON body, the image was delivered but the backend recorded a 502. The response is now converted to streaming events for the client and billed by usage. (#5057)
+- **Temporary Gemini overload disabled the whole account**: when the upstream is overloaded or a reply is interrupted, the gateway now only backs off briefly instead of putting the whole account in cooldown. Thanks to @DNAlec. (#5009)
+- **Gemini process errors treated as lost logins**: the two cases are now distinguished. An explicit 401 from the upstream still counts as a lost login. Thanks to @DNAlec. (#5011)
+- **Self-signed Gemini payloads broken after an upgrade**: installation, upgrades and `prepare-gemini` now keep the agy shipped with the payload instead of replacing it with another version. (#5058)
+- **Interrupted upgrades shown as “up to date”**: deployment files are now restored to the previous version, so you can simply retry. (#5059)
+- **New VMs inherited old degradation marks**: deleting a VM now clears its mark, so a new VM with the same ID is unaffected. Thanks to @Chen-AnJu. (#4999)
+- **Live refresh stuck on the logs page**: it could stay paused indefinitely, and the new-log notice covered the first row. Both are fixed. Thanks to @DNAlec. (#5008)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.256`, all-Rust panel, Rust data plane for all platforms, no Node |
+| CRAG | `6.0.44` (`payload-2026.12.24-crag-6.0.44`), x86 package only |
+| CRAGGemini | `0.6.61` (`payload-2026.12.24-gemini-0.6.61`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+No database changes or configuration edits are needed when upgrading from v2.0.255.
+
+- **With Google accounts, upgrade using the new script**: if `install.sh` in the deployment directory is from v2.0.252 or earlier, it can upgrade the control plane but cannot update the Gemini host. Use this command:
+  ```bash
+  curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+  ```
+- **If you upgrade from the panel, switch blue-green, or have already upgraded with the old script**: with Google accounts, also run the command below on the server. Otherwise the Gemini host scripts stay on the old version. It restarts the Gemini host, so run it when idle. Replace `/opt/vm2api` with your deployment directory.
+  ```bash
+  curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- prepare-gemini --dir /opt/vm2api
+  ```
+- **With self-signed Gemini payloads**: upgrade to this release first, then run `prepare-gemini`, in that order. If an old script has already replaced agy, copy it back from the original payload. See [section 4 of the upgrade guide](https://github.com/DISokolov/vm2api/blob/main/docs/UPGRADE_NO_NODE.md).
+- **Check the telemetry switches after upgrading**: VMs whose switch was changed without a later kernel restart will follow the current panel setting.
+  - Turning telemetry on takes up to about 14 seconds. The status may show “unconfirmed” in the meantime.
+  - KVM VMs without a machine profile on cluster nodes stay off, and the status page explains why. The “waiting for instance confirmation” message shown after saving will never resolve.
+  - “Keep upload records for 1/7/30 days” currently has no effect.
+- **Updating CRAG restarts Claude VMs**: about 1 minute each, so do it when idle. The update is refused while a conversation is waiting for a tool result; retry once it finishes. VMs already on 6.0.44 need no update.
+- **Upgrading from v2.0.253 or earlier**: read the [v2.0.254 upgrade notes](https://github.com/dofastted/vm2api/releases/tag/v2.0.254) first. Deployments that still have old Node settings fail to start until the settings are removed.
+- **Rollback**: set `VM2API_IMAGE_TAG` in `.env` back to the previous version and recreate the container. The database needs no changes. With Google accounts, roll back the host scripts too. Do not use an older `prepare-gemini` to roll back self-signed payloads.
+
+**Not yet tested in practice**
+
+- Streaming image generation with standard keys was tested only against a simulated upstream, not a real upstream or a production server.
+- The two Gemini fixes have not been tried against real Google errors.
+- The logs page changes passed automated tests only and have not been viewed in a browser.
+- Restoring files after an interrupted upgrade has not been tried with real Docker.
+- Telemetry switches were tested only offline against the released 6.0.44 kernel, not end to end from panel to kernel or on a real KVM VM.
+
+## 2.0.255 — 2026-12-24
+
+## Summary
+
+Fixes streaming image generation with image-only keys: 5 Codex image models used to return 502 for any streaming request and now deliver images one by one in the streaming format. Everything else is identical to v2.0.254.
+
+## Bug fixes
+
+- **Image-only keys returned 502 on streaming**: the upstream answers streaming requests with a single JSON body, which the gateway did not accept, so generated images counted as failures. After the usual validation, each image is now sent to the client as a completion event. Non-streaming requests are unaffected. (#5054)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.255`, all-Rust panel, Rust data plane for all platforms, no Node |
+| CRAG | `6.0.44` (`payload-2026.12.24-crag-6.0.44`), x86 package only |
+| CRAGGemini | `0.6.60` (`payload-2026.12.23-gemini-0.6.60`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Upgrading from v2.0.254**: no database changes or configuration edits. Host scripts and kernels stay as they are.
+- **Upgrading from v2.0.253 or earlier**: read the [v2.0.254 upgrade notes](https://github.com/dofastted/vm2api/releases/tag/v2.0.254) first. Deployments that still have old Node settings fail to start until the settings are removed. After a panel upgrade or a blue-green switch, also run `prepare-gemini`.
+- **Rollback**: set `VM2API_IMAGE_TAG` in `.env` back to the previous version and recreate the container. The database needs no changes. If you return to v2.0.253, roll back the host script `gemini-host.py` too.
+
+**Not yet tested in practice**: this fix was tested only against a simulated upstream, not a real upstream or a production server.
+
+## 2.0.254 — 2026-12-24
+
+## Summary
+
+Settings are now separate for each provider, so changing one does not affect the other two. Idle sessions no longer hold execution slots, and existing sessions return to their original account more easily. The control plane image no longer includes Node. **Read the upgrade notes below before upgrading: deployments that still have old Node settings will fail to start.**
+
+## Highlights
+
+- **Settings split by provider**: Anthropic, OpenAI and Google each have their own scheduling, session, redaction, probe and plan capacity settings. Plan capacity can be set to “Standard” or “High concurrency” in one click, and after saving the page shows whether the settings actually took effect. (#5014, #5022, #5031, #5049)
+- **Idle sessions no longer hold execution slots**: a slot is released as soon as the request ends, making room for new sessions. Existing sessions returning to their original account may exceed the limit by a few; the number depends on the plan and can be changed in settings. (#5028)
+- **New “Tile tree” on the VM page**: expand by machine or provider, with one tile per VM. Press `T` to switch and drag to reorder. The list also shows the kernel actually in use, and IDs can be sorted. (#5050)
+- **Control plane image without Node**: only the Rust gateway process remains. Upgrade and maintenance commands no longer depend on Node either. (#5020, #5024, #5033, #5047)
+- **CRAG 6.0.44**: Opus 5.6 and Sonnet 5.6 use their own system prompts and tool definitions, which old templates no longer override. (#5048)
+- **Redaction for more endpoints**: Agent Sessions and Google Interactions now follow the redaction switch. (#5029)
+- **Reason shown when Gemini refuses to draw**: if the model replies with text and no image, that text is returned as is, without a retry and without being recorded as a user violation. **This takes full effect only with the next CRAGGemini kernel**; 0.6.60 does not support it yet. (#5038)
+
+## Bug fixes
+
+- **Gemini host failed to start on Ubuntu 22.04**: the older bwrap shipped with the system does not recognize one startup argument. The host now starts, and “Diagnose host” no longer falsely reports success. (#5039)
+- **Changing Google plan capacity interrupted conversations**: capacity is now adjusted in the running process, so active conversations continue. (#5034)
+- **Proxies stayed unavailable after an outage**: a proxy disabled by network problems is retried automatically after about 5 minutes and restored if it works. Wrong passwords and certificate errors still need manual action. Thanks to @Niutopia. (#5041)
+- **Google accounts on broken proxies were tested repeatedly**: the retest interval is now 10 minutes instead of 60 seconds. After the proxy recovers, the account may take up to 10 minutes to return to use. Thanks to @panjinhe (阿鹤-HeyRoute). (#5040)
+- **Subagent progress label requests queued until 429**: they are now scheduled separately and no longer wait for a long turn of the same subagent. Thanks to @dumplin233. (#4873)
+- **“Claude Code only” blocked automatic titles**: official Claude Code started through Orca or the Agent SDK now gets its titles. (#5037)
+- **OpenAI conversations could continue with the wrong content under redaction**: when the gateway does not have the history, it now returns 400 instead of forwarding the request upstream. (#5027)
+- **False 503s from external APIs**: reading the VM and Google account lists right after the panel refreshed them no longer returns 503. (#5025)
+- **Machines page and CPU alerts overstated usage**: when the control plane container has a CPU limit, usage is now calculated from the host’s real core count. Displayed usage may drop after upgrading; alert thresholds are unchanged. (#5036)
+- **One faulty VM made the whole CRAG update fail**: paused or failed VMs are now skipped with a reason and can be updated after they recover, without affecting other VMs. (#5017)
+- **Maintenance commands could not connect when the panel listens on a specific IP**: maintenance commands and the install script now use the actual listening address. (#5042, #5044)
+- **No warning for a wrong protocol in custom endpoints**: it used to be treated as Anthropic. The gateway now returns 400 and lists the available protocols. Saved configurations are unaffected. (#5046)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.254`, all-Rust panel, Rust data plane for all platforms, no Node |
+| CRAG | `6.0.44` (`payload-2026.12.24-crag-6.0.44`), x86 package only |
+| CRAGGemini | `0.6.60` (`payload-2026.12.23-gemini-0.6.60`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+This release has no database changes. See [UPGRADE_NO_NODE.md](https://github.com/DISokolov/vm2api/blob/main/docs/UPGRADE_NO_NODE.md) for the full guide to removing Node.
+
+**Before upgrading**
+
+- **Remove old settings that route through Node**: check `.env` and compose override files against the list in section 1 of the guide. Default installations have none of these settings; only customized ones need changes.
+  - **Check first if you use one-click panel upgrades**: the old panel cannot stop this. It replaces the container, the new version fails to start and the panel becomes unreachable. You then have to remove the settings on the server and recreate the container.
+  - The new `install.sh` aborts before stopping the service if it finds old settings.
+- **If you still use SQLite, upgrade in two steps** and do not run the old script from the deployment directory:
+  ```bash
+  curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251
+  curl -sSL https://raw.githubusercontent.com/DISokolov/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+  ```
+- **If you changed the panel `HOST` to a specific IP** (the default is `0.0.0.0`, usually overridden in `docker-compose.override.yml`):
+  - The one-click panel upgrade fails before pulling the image, leaving the running service untouched. Use the second command above instead. For blue-green deployments, follow the blue-green procedure.
+  - If you still use SQLite, set `HOST` back to `0.0.0.0` before the two-step upgrade and restore it once both steps are done. The panel listens on all network interfaces in the meantime, so check your firewall first.
+- **Blue-green deployments**: replace `bg-deploy.sh` and `compose.bluegreen.yml` in `deploy/bluegreen/` with the ones from this release before upgrading. `install.sh upgrade` stops at the CRAG step, reporting that the control plane container vm2api is not running (“控制面容器 vm2api 未运行”); then run `bg-deploy.sh`. Upgrading from v2.0.251 or earlier requires `--restart` and causes a brief interruption.
+
+**After upgrading**
+
+- **Sync the Google host scripts**: `install.sh upgrade` updates them. After a panel upgrade or a blue-green switch, also run the command below on the server. Without it, the Ubuntu 22.04 fix, capacity changes without interruptions and over-limit access for existing Google sessions do not take effect. It restarts the Gemini host, so run it when idle.
+  ```bash
+  sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api
+  ```
+- **To let existing Claude sessions exceed the limit too**: running CRAG kernels must be restarted once. On x86, `install.sh upgrade` or a panel upgrade does this while updating to CRAG 6.0.44. For blue-green deployments, update CRAG yourself on the Kernels page. On ARM64, or if a VM was busy and not updated, restart the VM. Everything still works if you skip this.
+- **If Google uses “Cache first”**: in settings, switch to “Balanced” and save, then switch back to “Cache first” and save. Otherwise the host keeps using the previously saved strategy.
+- **If your own scripts change settings**: the old shared fields now return 400. Write settings per provider as described in the [provider configuration guide](https://github.com/DISokolov/vm2api/blob/main/docs/vendor-routing.md). The command from the v2.0.253 notes for the Fable switch no longer works either; use Settings › Anthropic › Scheduling.
+- **Clients using OpenAI with redaction**: if continuing a conversation returns 400 `previous_response_not_found` (history older than 30 minutes, or the gateway was restarted), drop the old ID and resend the full conversation.
+- **Agent Sessions with redaction**: when the model mentions sensitive content from earlier turns, the client sees placeholders.
+- **Default column order on the VM page changed**: 5H and 7D moved forward and the egress proxy moved back. Custom layouts are kept. If you hid the “Model degradation” column, enable it again to see OpenAI degradation alerts. The seven segments of the 7D quota bar mark time, not daily usage.
+- **Stopped custom-erofs VMs**: those that need a larger disk are no longer resized during the upgrade; this now happens at the next start.
+
+**Rolling back to v2.0.253**: you can no longer switch back to Node through settings. Set `VM2API_IMAGE_TAG` in `.env` to `v2.0.253` (add `-arm64` on ARM64), recreate the container and roll back the host script `gemini-host.py` too. The database needs no changes. Changes made on the new settings page are not carried back; the old version uses the settings from before the upgrade.
+
+**Known limitations**
+
+- For Claude accounts on the cli-node kernel, existing sessions can hardly ever exceed the limit; this requires CRAG.
+- Keys with image generation access only still do not show the original text when Gemini refuses to draw.
+
+**Not yet tested in practice**
+
+- Session stickiness was tested only against a simulated upstream, without real accounts and without reloading the kernel on a real VM.
+- Since Node was removed, Gemini maintenance installs, long-running operation on ARM64 and operations involving VMs have not been tested.
+- The settings page and tile tree have not been tested with real provider accounts or a production panel, nor viewed in Safari, Firefox or on real phones.
+- The Google capacity change and the fix for older bwrap were tested only in simulated environments.
+
+**Upgrading from v2.0.252 or earlier**: also read the upgrade notes of the releases in between. v2.0.253 includes database migration 064 and v2.0.252 includes 063. Back up the database first.
+
+## 2.0.253 — 2026-12-23
+
+## Summary
+
+By default, Fable is now assigned only to Claude accounts that can actually use it. Codex accounts found to be degraded are no longer released by mistake for regular requests. Restarting a VM whose proxy is disabled no longer leaves it stopped. This release changes the database, so back it up before upgrading.
+
+## Highlights
+
+- **Fable assignment by plan**: by default, Fable goes only to Max, Team Premium and API key Claude slots, not to accounts that cannot use it. Other models are unaffected. (#5007)
+- **Plan sync after credential refresh**: when an account is upgraded or downgraded, the panel and scheduling follow. If the plan cannot be read, the previous one is kept and credential refresh is unaffected. (#5007)
+- **Custom endpoints in the translation plugin**: you can set your own endpoint address, key and model name in OpenAI or Anthropic format. Leave them blank to keep using DeepSeek. (#4979)
+- **New VM maintenance commands**: check and repair VM configuration, state and disks from the control plane container. By default they only preview and change nothing. (#4983, #4990, #4994)
+- **More stable under high concurrency on one key**: a burst of requests no longer uses up database connections and slows down other keys. (#4997)
+- **Gemini host components no longer need Node**: the host does not need Node to install or maintain this release’s Gemini components. (#4978)
+
+## Bug fixes
+
+- **Codex accounts limited for degradation were restored by mistake**: clearing a cooldown used to lift the limit too. The two are now separate, and a limited account accepts only test and image requests. (#5000)
+- **VMs stayed down when restarted with a disabled proxy**: the watchdog, manual restart and service recovery now first confirm that the VM can start. If it cannot, it keeps running and the reason is shown. (#4992, #4996)
+- **Requests failed during a Gemini host restart**: they now wait up to 55 seconds and continue once the host is back, without holding a concurrency slot. (#4991)
+- **Requests wrongly rejected during brief database disconnects**: if the database does not confirm a usage registration, the gateway now checks first. Registered requests continue and are not counted twice. (#5001)
+- **Gaps in Google prompt masking**: with “Masked · Not billed” enabled, requests from official clients and Google AI Plan also hide and deduct prompts added by the gateway. (#4993, #4998)
+- **Inconsistent account status**: degraded Codex accounts are now listed as “Limited”, and lifting the limit explains the consequences. Google accounts in the account pool show the same status and reason as on the Machines page. (#4995, #5002, #5005)
+- **Stopped VMs did not get the new package during a CRAG update**: they used to be skipped, after which the install script reported a failure. The package is now installed and the VMs stay off. (#5015)
+- **Page error after clicking “Restore service”**: check results are now displayed correctly. (#4982)
+- **List froze while saving proxies**: it now shows the previous content without waiting for the save to finish. (#4997)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.253`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.60` (`payload-2026.12.23-gemini-0.6.60`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Back up the database first**: this release includes database migration 064. It only creates one table, does not change existing ones and runs automatically at startup. Blue-green upgrades are possible.
+- **Fable is no longer assigned by default to these Claude accounts**: Pro, Team Standard, Free and Enterprise, as well as OAuth and Setup Token slots without a recorded plan. If you have only such accounts, Fable requests will fail after upgrading.
+- **Check the Fable switch on older deployments**: if settings were ever saved in the panel on an older version, the configuration contains `fable_requires_max: false`, which keeps Fable open after the upgrade. Change it to `true` manually. The panel has no such switch; use this command, which takes effect immediately without a restart:
+  ```bash
+  curl -fsS -X PUT http://127.0.0.1:8787/api/panel/routing \
+    -H "Authorization: Bearer $VM2API_API_KEY" -H 'Content-Type: application/json' \
+    -d '{"pool":{"fable_requires_max":true}}'
+  ```
+  Use your own port if you changed it. When Anthropic offers Fable to Pro as a promotion, replace `true` with `false` to allow it temporarily.
+- **After re-importing a Team Premium account**: Fable is assigned again only after the plan is next read.
+- **Update the Gemini host scripts together**: upgrade `gemini-host.py`, `gemini_agy_patch.py`, `fetch-default-gemini.py` and `gemini-maintenance.py` along with the control plane, then restart the host. If only some are replaced, the host will not start or components will not install.
+- **Upgrade CRAGGemini to 0.6.60**: with “Masked · Not billed” enabled, prompts added by the kernel itself are masked and deducted only with 0.6.60. On 0.6.59, only the part added by the gateway is handled; other features are unaffected.
+- **When changing the translation plugin endpoint**: if the key is left blank, the existing key is sent to the new endpoint.
+- **The upgrade checks VM disks and, if needed, stops VMs to enlarge them**:
+  - Whole-machine enlargement of custom-erofs VMs has not been tested in practice. Stop them before upgrading and back up `vms/<VM ID>/kvm/slot-state.ext4`.
+  - Stopped VMs are enlarged but not started; start them yourself after the upgrade. Unfinished enlargement resumes at startup and data is kept. If a VM repeatedly fails to start, do not reset it; restore it from the backup.
+  - If a VM was running and did not come back after enlargement, rerun this command (for blue-green deployments, replace `vm2api` with the current container name):
+    ```bash
+    docker exec vm2api /opt/vm2api/image-bin/kin-gateway vm-maintain --apply --components=disk --ids=<VM ID>
+    ```
+  - Blue-green upgrades do not run the check automatically. Run it from the deployment directory after switching. The command below only previews; add `--apply` to execute. It has not been tested in practice on a blue-green deployment:
+    ```bash
+    docker exec "$(cat bluegreen/container)" /opt/vm2api/image-bin/kin-gateway vm-maintain --components=config,disk,runtime
+    ```
+- **Deployments with `KIN_EXECUTION_BOARD=redis`** (off by default): the first start registers a generation ID for the Redis data. If the data is later lost or replaced, the gateway refuses to start with an error containing `execution board generation missing or changed`. Stop accepting new requests and check for old gateways still running and unsettled requests. Do not simply put the old ID back into Redis.
+- **Rolling back to v2.0.252**: switch back to the old image. The database does not need to be rolled back; the new table and migration record stay. Roll back the four Gemini host scripts too. CRAGGemini 0.6.60 can stay.
+- **Not yet tested in practice**:
+  - Fable assignment for Team Premium and API key slots was tested only with simulated data, not by refreshing real account credentials.
+  - Gemini host restarts and prompt masking were tested only in simulated environments.
+  - Concurrency and database changes were tested in an isolated environment, without real traffic and without rehearsing old and new gateways side by side or a rollback. Load tests did not reach a stable 5,000 requests per minute.
+- **Known issue**: during a CRAG update, paused or failed VMs may still not get the new package, and the install script reports a failure. Upgrades from v2.0.252 are unaffected because the CRAG version is the same.
+- **A later release will remove Node**: the upgrade script in this release still uses Node. After the removal you will not be able to switch back to Node through configuration. If you have not migrated to PostgreSQL, upgrade to v2.0.251 first and complete the migration.
+- **Upgrading from v2.0.251 or earlier**: also read the upgrade notes of the releases in between. v2.0.252 includes database migration 063.
+
+## 2.0.252 — 2026-12-23
+
+## Summary
+
+Request counts and concurrency are tracked more accurately, and charges are settled even if the gateway exits midway. Google accounts are retested according to their quota reset time, with clearer status. The Machines page can create KVM VMs. This release changes the database, so back it up before upgrading.
+
+## Highlights
+
+- **Create KVM VMs on the Machines page**: choose Debian 12 or Ubuntu 24.04, pick a size and paste an SSH public key, and you get a ready login command. Start, stop, resize, view logs and delete on the same page. Tested only with Docker Desktop on WSL, not on Linux hosts connected over SSH. (#4940)
+- **Interrupted charges settled automatically**: if charging fails after a request completes, or the gateway exits, recorded usage is charged later. Nothing is charged twice and requests are not resent. (#4956)
+- **Content check range changed for long conversations**: only the first 100,000 characters of each request are checked, in this order: system prompt, tool descriptions, then the conversation from oldest to newest. This should reduce false blocks in very long conversations, but the latest messages may go unchecked. (#4956)
+
+## Bug fixes
+
+- **Requests with more than 5 minutes of output released their concurrency slot early**: the slot is now held until the request ends, so key and user limits are more accurate. (#4956)
+- **Gemini still queued with a queue size of 0**: requests are now rejected as soon as capacity is full. (#4956)
+- **Keys could not be deleted**: deleting a key with unsettled requests in the panel used to return 500 and now works. (#4972)
+- **Google accounts were retested too early**: after quota runs out, the system waits for the full reset time given by Google, up to 30 days. A background credential refresh no longer changes the schedule. (#4973, #4976, #4977)
+- **Broken proxies shown as “Initializing” forever**: the status is now “Runtime failure · bound proxy unavailable”, with a retry every 60 seconds. The message clears once the proxy recovers. (#4976, #4977)
+- **Wrong Google account status in account pools and notifications**: accounts that have not passed testing are no longer shown as available or counted as normal in notifications. (#4969)
+- **Missing alerts for new machines in a restart loop**: regular Docker machines that keep restarting after launch now reliably trigger an alert. (#4940)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.252`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.59` (`payload-2026.12.23-gemini-0.6.59`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Back up the database first**: this release includes database migration 063. Run `deploy/bluegreen/bg-deploy.sh --restart` during off-peak hours and plan for a brief outage. If you have several gateways, replace them all together.
+- **Update both Gemini host scripts together**: upgrade `scripts/gemini-host.py` and `scripts/gemini_host_native.py` along with the control plane, then restart the host. Otherwise accounts going through the host do not get the full reset time. CRAGGemini needs no update.
+- **Some Google accounts appear unavailable right after the upgrade**: account pools show them as available only after a live check passes. Accounts banned by Google are reported as limited in notifications, no longer as normal.
+- **During a database outage, standard keys without a request limit also get 503**: every request must now be registered in the database before it is sent.
+- **Lowering a key’s request limit may be refused**: a new limit below “used + in progress” cannot be saved.
+- **Keys with a request limit**: holds left behind when an old version was force-stopped are not cleaned up automatically and keep using the allowance. Check them manually.
+- **Requirements for creating KVM VMs**:
+  - The host must be amd64 and containers must be able to open `/dev/kvm`. If not, the page explains why.
+  - The first VM requires downloading a system image, which takes a few minutes.
+  - Disks can only be enlarged.
+  - Shut down from the page. Running `poweroff` inside the VM makes it start again automatically.
+- **Rolling back to v2.0.251 or earlier**: the database does not need to be rolled back, but stop accepting new requests and wait until the query below returns 0 before switching. Otherwise those requests are never charged and keep using the allowance. Check other unfinished holds manually, and roll back both host scripts too.
+  ```sql
+  SELECT count(*) FROM request_quota_holds WHERE terminal_delta IS NOT NULL;
+  ```
+- **Not yet tested in practice**: the Google account fixes passed automated tests only, without real accounts or proxies. Charging and concurrency changes were tested in an isolated environment without real traffic, and rollback has not been rehearsed.
+- **Known issues, not fixed in this release**:
+  - The page may show an error after you click “Restore service (shut down → start)” in the panel. The recovery itself has completed; refresh the page.
+  - In deployments with the control plane switched back to Node (`KIN_CONTROL_PLANE=node`), Google accounts are not tested automatically and receive no requests. Use the default Rust control plane.
+  - If Redis is disconnected for more than about 15 seconds, concurrency slots are still released only after they expire in about 5 minutes.
+- **A later release will remove Node**: after that you will not be able to switch back to Node through configuration. If you have not migrated to PostgreSQL, upgrade to v2.0.251 first and complete the migration.
+- **Upgrading from v2.0.250 or earlier**: also read the upgrade notes of the releases in between.
+
+## 2.0.251 — 2026-12-23
+
+## Summary
+
+Fixes a batch of problems with automatic testing and retesting of Google accounts, so they recover on their own more easily after errors. CRAGGemini moves to 0.6.59, and the “Zero injection” request format now matches the official custom agent.
+
+## Highlights
+
+- **“Zero injection” matches the official custom agent**: requests have the same structure as custom agents in the official Antigravity CLI, and XML tags in your prompt are kept as is instead of being renamed. Note that the official Antigravity identity statement is now included, and third-party brand names are still replaced. Requires CRAGGemini 0.6.59. It has been running on one production server (customized build): all 29 real requests in the 15 minutes after switching succeeded. The content actually sent to Google was not checked. (#4963)
+- **Google accounts initialize automatically after import**: after importing a full account package you no longer need to start initialization manually, and it resumes if interrupted. (#4954)
+- **Unified colors on the Machines page**: indigo is now the only scheme. (#4948)
+
+## Bug fixes
+
+- **One unavailable model disabled the whole Google account**: if automatic testing hits a model the account does not have, it now tries the next one. (#4965)
+- **Google accounts were retested constantly after quota ran out**: they are no longer retested every 10 seconds. If another quota group still has allowance, it is tested first and the account is released if it passes. (#4957, #4960, #4965)
+- **Inaccurate Google account status**: exhausted quota is shown as “Limited” and a lost login as “Sign in again”, instead of “Initializing” for both. (#4960, #4961)
+- **Google accounts wrongly marked as needing a new login**: retesting now continues when credentials fail temporarily. (#4949)
+- **Bulk disabling missed some Google accounts**: all of them are now disabled. (#4949)
+- **Wrong Google account status after a blue-green switch**: the new version relies on database records and retests accounts whose testing was unfinished. (#4962, #4965)
+- **Duplicate cost when several Codex slots share an organization**: each slot shows its own cost, and totals no longer add it up repeatedly. (#4862)
+- **The Machines page deleted newly created machines**: machines in an unclear state after launch are now kept with a warning. If the configuration cannot be read, the page no longer shows “No limit” and resizing is disabled. (#4946)
+- **Keys kept getting 429 after a Redis disconnect**: releasing concurrency slots is now retried automatically, without the 5-minute wait. (#4955)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.251`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.59` (`payload-2026.12.23-gemini-0.6.59`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Upgrading from v2.0.250**: no database changes. Run `deploy/bluegreen/bg-deploy.sh --restart` during off-peak hours and plan for a brief outage.
+- **Update both Gemini host scripts together**: upgrade `scripts/gemini-host.py` and `scripts/gemini_host_inference.py` along with the control plane, then restart the host. Roll them back together too.
+- **CRAGGemini 0.6.59**: hosts with a manually specified payload must be switched manually. “Zero injection” works fully only after both vm2api and CRAGGemini are upgraded.
+- **Blue-green upgrades**: unfinished Google account tests are handed over only if both sides run v2.0.251 or later, so the first switch to this release does not hand them over. We have not tested a live switch with both processes online. After switching, check whether any Google accounts stay in “Initializing” for a long time.
+- **Tested in practice**: this release has been running on two production servers. Two points were confirmed on real accounts: accounts with exhausted quota are no longer retested every 10 seconds, and some accounts previously shown as “Initializing” now show “Limited” or “Sign in again”. The other Google account fixes passed automated tests only.
+- **Known issues, not fixed in this release**:
+  - After quota runs out, a Google account is normally retested at the reset time given by Google, with two exceptions: it is tested again right after a background credential refresh, and a 429 returned through the host scripts waits at most 1 hour.
+  - In deployments with the control plane switched back to Node (`KIN_CONTROL_PLANE=node`), Google accounts are not tested automatically and receive no requests. Use the default Rust control plane.
+  - If Redis is disconnected for more than about 15 seconds, concurrency slots are still released only after they expire in about 5 minutes.
+- **Upgrading from v2.0.249 or earlier**: also read the v2.0.250 upgrade notes. Back up the three places with Google account data first and update that release’s host scripts.
+
+## 2.0.250 — 2026-12-23
+
+## Summary
+
+Whether a Google account can be used now depends only on actual test results. Codex can analyze local videos directly, the panel has a new Machines page, and Codex slots recover automatically after a restart.
+
+## Highlights
+
+- **Unified Google account status**: only accounts that pass testing receive requests. After an error, a retest is scheduled automatically based on the cause. Quota, verification links and the latest test result are shown in the panel. Not yet tested on a production server, and some issues remain; see the upgrade notes. (#4930, #4933, #4942)
+- **Codex analysis of local videos**: with the included helper installed, drag an MP4 or WebM into Codex to view frames and hear audio by time range. Follow-up questions need no re-upload. Supports macOS and Linux; see `docs/API.md` for installation. (#4928, #4932)
+- **New Machines page**: administrators can choose an image and size to create regular Docker machines, then start, stop, resize, view logs and delete them. Tested only with local Docker, not on Linux nodes connected over SSH. KVM VMs are not supported yet. (#4939)
+- **More complete integration API**: added account pool and node endpoints. VMs, Gemini accounts and keys support more fields, and list reads are cached. (#4903)
+- **More extension points for plugins**: plugins can add panel roles and page endpoints, restrict which nodes a key can use and write their own data along with key changes. Intended for plugin developers and not yet tested in practice. (#4908)
+
+## Bug fixes
+
+- **Codex slots kept returning 502 after a restart**: after a restart, upgrade or blue-green switch, per-slot Codex kernels that were running are restored automatically; manually stopped ones stay stopped. Covered only by unit tests and simulated kernels, without a blue-green switch in real containers. (#4925, #4936)
+- **Healthy Codex kernels reported as shared kernels**: the diagnostics page no longer reports this by mistake. (#4925)
+- **All Gemini accounts briefly unavailable**: the account list is now returned even when the host is slow. If the list is stale or empty, it is retried after at most 5 seconds. Verified only in a test environment. (#4916, #4917)
+- **Test results of the old account reused after an account change**: after a slot’s Google account, proxy or egress changes, it must pass testing again before receiving requests. Not yet tested with real accounts. (#4941)
+- **System prompt of the official Antigravity CLI leaked into requests**: before a request goes to CRAG Gemini, the client’s own leading system prompt is removed. The official client is recognized in all four protocols. (#4937)
+- **Kernel unreachable after restarting a local KVM slot**: the communication port is no longer omitted from the kernel configuration after changing the persona, stopping and starting, or reloading. Not yet verified on real KVM. (#4911, #4935)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.250`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.58` (`payload-2026.12.23-gemini-0.6.58`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Prepare a rollback point first**: most changes in this release have not been tested in a real environment. Run `deploy/bluegreen/bg-deploy.sh --restart` during off-peak hours and plan for a brief outage.
+- **Back up Google account data before upgrading**: database migration 062 clears old penalty and ban records. Back up the Gemini account (`gemini_env`) rows in `scheduler_node_penalties` and `scheduler_credential_health_states`, and `gemini_slot_prefs` in settings.
+- **Update all three Gemini host scripts together**: upgrade `scripts/gemini-host.py`, `scripts/gemini_host_account.py` and `scripts/gemini_host_native.py` along with the control plane, then restart the host.
+- **Google accounts need some time after the upgrade**: each account receives requests only after its first successful test. The system scans every 10 seconds and tests at most 4 at once. For urgent accounts, start a test in the panel.
+- **Rollback**: stop writes from the new version, roll back the control plane and the three host scripts, restore the three data sets above from backup, check the migration records and restart.
+- **Per-slot Codex kernels**: affects only deployments with `KIN_CODEX_KERNEL_MODE` set to `per-slot`. They recover automatically after the upgrade and no longer need individual manual restarts. If the log stays at `per-slot codex kernel recovery deferred`, confirm that the old container has exited and run `docker kill -s HUP <current container>`.
+- **CRAGGemini 0.6.58**: compared with 0.6.57 it only adds one diagnostic record: when Google returns 400, the request structure is logged without the content. Hosts with a manually specified payload must be switched manually.
+- **Known issues, not fixed in this release**:
+  - When a Google account’s credentials fail temporarily, it may be wrongly marked as needing a new login and is then no longer retested automatically.
+  - When disabling Google accounts in bulk in the panel, some may stay enabled. Refresh and check afterwards, and disable any that remain.
+  - A few Google accounts may stay in initialization forever or be retested too often.
+  - In deployments with the control plane switched back to Node (`KIN_CONTROL_PLANE=node`), Google accounts are not tested automatically and receive no requests. Use the default Rust control plane.
+  - The Machines page occasionally cannot read a machine’s configuration, shows “No limit” and prefills 1 core and 1 GB when resizing. If you know a limit was set, do not resize yet; refresh until the original values appear.
+  - When creating a machine on the Machines page, if querying Docker fails within 2 seconds of launch or the program restarts once on its own, creation is treated as failed and the machine is deleted. Create it again.
+  - If the connection drops right after Redis reserves a concurrency slot, the slot lingers for about 5 minutes. Keys or users with a low concurrency limit may get 429 during that time; it clears on expiry.
+- **Upgrading from v2.0.248 or earlier**: also read the v2.0.249 upgrade notes, which include extra steps for KVM slots created earlier.
+
+## 2.0.249 — 2026-12-23
+
+## Summary
+
+Fixes Claude sessions that kept failing after a single error and special spaces that made requests return 502. Google account errors and expiry times are more accurate, and incoming requests access Redis less often.
+
+## Highlights
+
+- **Stricter recovery in OpenAI degradation checks**: an account recovers automatically only if it passes the audio check and answers a question correctly in the same round. You can also define your own question or add one to regular probes (off by default). Tested only with simulated requests. (#4897)
+- **Fewer Redis calls for incoming requests**: requests per minute, key concurrency and user concurrency are combined into one check, with the database still making the final quota decision. If Redis times out, local counters are used and no 503 is returned. Long load tests with two gateways, full HTTP tests and a live blue-green switch were not performed. (#4851)
+- **Less repeated parsing of request content**: the parsed result and the risk check input are reused within the same request. The two-gateway performance comparison is unfinished, so there are no figures yet. (#4921)
+
+## Bug fixes
+
+- **Claude sessions kept failing after one error**: after an occasional upstream 400 about a missing inline-tools marker, all requests on the same account kept failing and the session could be blocked for 10 minutes. You can now simply retry and continue. Tested only against a simulated upstream; the source of the first 400 is still unknown. (#4910)
+- **Special spaces made requests return 502**: when a Claude conversation contained full-width or other special spaces and the gateway had to rewrite paths in it, the gateway could crash, including on retry. This now works and the spaces are kept as is. (#4922)
+- **Inaccurate Google account errors**: an ordinary 403 is no longer reported as a regional restriction, and a temporary refresh failure no longer as a need to sign in again. After renewal the panel shows the new expiry time. Not yet tested with real accounts. (#4923)
+- **Scheduling list lost during brief database read failures**: the last usable list is now kept. When several requests read the Gemini account list at once, it is read only once. (#4896)
+- **Kernel restart loop in KVM slots with a custom username**: this affected Claude slots using local KVM with `wrap`, and manual fixes were overwritten on restart. The actual path inside the slot is now used. Startup has not yet been verified on real KVM. (#4924)
+- **Translation plugin missed internal reminders**: incomplete internal reminders in a few forms could be sent for translation and are now blocked. Newly saved settings are also no longer overwritten by old values. (#4905)
+- **ARM64 image pushes often failed**: a failed push is now retried automatically with the same verified image. (#4915)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.249`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.57` (`payload-2026.12.23-gemini-0.6.57`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Plan for a brief outage**: this release has no database migrations, but a blue-green switch has not been tested in practice. For both upgrade and rollback, run `deploy/bluegreen/bg-deploy.sh --restart` during off-peak hours.
+- **Restart slots manually with per-slot Codex kernels**: affects only deployments with `KIN_CODEX_KERNEL_MODE` set to `per-slot`; the default shared mode is unaffected. After a restart these kernels do not recover automatically and requests return 502, so restart each slot in the panel. Earlier versions have the same problem, and the fix is not in this release. (#4891)
+- **Sync the Gemini host scripts**: on machines with a Gemini host, update `scripts/gemini-host.py`, `scripts/gemini_host_account.py` and `scripts/gemini_host_native.py` together, then restart the host. Roll them back together too.
+- **CRAGGemini 0.6.57**: requires vm2api v2.0.248 or later for the unified login fix to take effect. Hosts with a manually specified payload must be switched manually.
+- **KVM slots created earlier may need one more step**: if the guest disk was first started with a kin-kvm image from before #4500 and the slot record contains `kvm_custom_user: true`, upgrading vm2api alone is not enough. Update the guest scripts and rebuild the runner as described in `docs/crag-kvm.md`, or recreate the slot.
+- **New optional environment variable**: `KIN_GEMINI_HOST_LIST_TIMEOUT_MS` is the timeout for reading the Gemini account list. The default is 10000 ms (previously fixed at 2 seconds) and the range is 500 to 15000. It usually needs no change.
+- **Known issues, not fixed in this release**:
+  - If the connection drops right after Redis reserves a concurrency slot, the slot lingers for about 5 minutes. Keys or users with a low concurrency limit may get 429 during that time; it clears on expiry.
+  - If the Gemini host stays slow for a long time, all Gemini accounts may become briefly unavailable. They return automatically once the host recovers.
+- **Upgrading from v2.0.247 or earlier**: read the v2.0.248 upgrade notes first. They cover the `.env` check and extra steps for older versions.
+
+## 2.0.248 — 2026-12-23
+
+## Summary
+
+Model probes, usage probes and automatic renewal for Google unified login accounts now use the same credentials. Also fixed: conflicts when the control plane is split between Node and Rust, and long Codex conversations interrupted by a blue-green switch.
+
+## Bug fixes
+
+- **Wrong credentials read when probing models of Google unified login accounts**: model probes, usage probes and renewal could each read a different credentials file. They now all choose it by the official AGY rules. Model probes have not yet been tested with real accounts. (#4909)
+- **Renewal overwrote newer Google credentials**: when the host and the kernel renew at the same time, an old result no longer replaces the new credentials. (#4909)
+- **Misleading Google account initialization results**: if Google explicitly refuses, initialization stops at once and shows the reason. Without a real project, it is no longer treated as successful. (#4909)
+- **Node and Rust conflicted in a mixed control plane**: both used to run cluster background tasks, so cluster connections were rebuilt every minute and quota probe results could be overwritten with old values. The whole control plane now belongs to one side. Default all-Rust deployments are unaffected. (#4894)
+- **Blue-green switches interrupted long Codex conversations**: after a switch the old instance keeps its own Codex kernel and exits once its conversations finish, for up to 60 minutes. If the new instance fails to take over, it returns to standby instead of stopping halfway. (#4895)
+- **Old tasks modified recreated slots on remote nodes**: after a slot is deleted and recreated, leftover writes and cleanup from the old one no longer touch the new one. Verified only with automated tests and simulated failures, not on real remote nodes. (#4895)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.248`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.56` (`payload-2026.12.22-gemini-0.6.56`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Plan for a brief outage**: this release has no database migrations and the bundled kernels are unchanged. However, the blue-green handover works differently, and switching from an older version to this one has not been tested in practice. For the first upgrade and for rollback, run `deploy/bluegreen/bg-deploy.sh --restart` during off-peak hours instead of a blue-green switch.
+- **Check `.env` first**: with any of the settings below, the whole control plane goes to Node after the upgrade. Separate `KIN_ROUTE_OWNER_<control plane group>=rust` settings are overridden, with a warning in the startup log.
+  - `KIN_CONTROL_PLANE=node`
+  - Any `KIN_ROUTE_OWNER_<GROUP>=node` (including `INFERENCE`)
+  - `KIN_RUST_DATAPLANE_MODE` or `KIN_RUST_DATAPLANE_PLATFORMS` used to narrow the Rust inference platforms
+- **Limitations when Node owns the control plane**:
+  - These panel features are unavailable and their endpoints return 404: plugins, aggregated risk logs, live usage logs, computer specs, the computer database, progress and retry of Gemini onboarding verification, editing dynamic risk rules, manual device and session bans (unbanning still works) and key scope preview. With pure Node or a gateway without the Rust data plane, the Google AI Plan management API is unavailable too.
+  - If Rust still handles Claude inference, Claude quotas in the panel update only with probes. Enable scheduled quota probes (off by default).
+- **Returning to all-Rust**: remove `KIN_CONTROL_PLANE=node` and every `KIN_ROUTE_OWNER_*=node`, clear `KIN_RUST_DATAPLANE_MODE` and `KIN_RUST_DATAPLANE_PLATFORMS`, then recreate the container. A plain restart does not reread `.env`. Pure Node deployments must also remove `KIN_LEGACY_NODE` and `KIN_GATEWAY_ENABLED=0`.
+- **Sync the Gemini host scripts**: on machines with a Gemini host, update `scripts/gemini-host.py` and `scripts/gemini_host_account.py` together, then restart the host. The two files depend on each other; updating only one makes startup fail.
+- **Upgrading from v2.0.246**: also update `scripts/gemini-maintenance.py` and add the new `config/capacity-defaults.json`, without which the host fails to start. Accounts without individual settings switch to the default capacity for their plan; see the v2.0.247 notes.
+- **Upgrading from earlier versions**: proxy egress moves to separate containers, and redaction rules must be checked first; see the v2.0.246 notes.
+
+## 2.0.247 — 2026-12-22
+
+## Summary
+
+The VM and Keys pages have a new interface that makes it easier to check status and choose a scope. Default concurrency and session counts for all three platforms are now set by account plan. Read about the capacity changes below before upgrading.
+
+## Highlights
+
+- **VM page**: there is now a single interface. “Quick overview” is the default; press `V` for the “Detailed operations” table. Platforms switch within the page, details of each VM open in a drawer on the right, and refresh or Back returns you to the same place. Write operations were verified only with simulated data. (#4899)
+- **Keys page**: when creating or editing a key, choose “All available”, specific platforms or group pools. The bottom of the window shows how many accounts and channels the key can use. The scope of existing keys does not change automatically. You can also set spending limits per time window, an expiry date and a billing group. (#4884)
+- **Plan defaults**: the new “Plan defaults” section in settings controls concurrency, session seats and subagent limits by plan. Restore defaults in one click or apply them to all slots. Accounts with individual settings always keep their own values. (#4902)
+- **Claude language conversion plugin**: translates the user’s Chinese message for the current turn into English before sending it to Claude. English to Chinese and conversion between Simplified and Traditional Chinese are supported too. Off by default; translation between Chinese and English requires a DeepSeek key. If translation fails, the original text is sent by default. If the original must not leave your system, change the failure policy to “Reject”. Not yet tested with real DeepSeek and Claude accounts. (#4790)
+
+## Bug fixes
+
+- **Healthy Codex accounts marked as degraded**: accounts are no longer considered degraded when `gpt-6.1-sol` opens a new WebSocket connection. (#4904)
+- **Quota display on the VM page**: exceeded quota shows 0% instead of a negative number, and Fable quota past its reset time shows “Refresh pending”. (#4899)
+- **Outdated key list after group pool changes**: the key list updates immediately after a group pool is bound or unbound. (#4884)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.247`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.56` (`payload-2026.12.22-gemini-0.6.56`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Default capacity changes**: accounts without individual settings switch to the values below right after the upgrade. Previously changed global concurrency, Claude and Google session counts and the Claude subagent limit no longer apply. Set them again under “Plan defaults” in settings.
+
+  | Platform | Plan | Concurrency | Session seats | Subagents per session |
+  |---|---|---:|---:|---:|
+  | Claude | Pro, Team, Enterprise and unknown plans | 2 | 2 | 2 |
+  | Claude | Max 5x | 6 | 6 | 6 |
+  | Claude | Max 20x | 12 | 12 | 12 |
+  | OpenAI | Plus, Business and others | 3 | unchanged | unchanged |
+  | OpenAI | Pro $100 / $200 / $500 | 15 / 30 / 60 | unchanged | unchanged |
+  | Google | Basic plan | 2 | 2 | unchanged |
+  | Google | Pro | 3 | 3 | unchanged |
+  | Google | Ultra $100 / $200 | 10 / 20 | 10 / 20 | unchanged |
+
+- **Pay attention to session seats and subagents**: Claude session seats used to default to 5, 12 and 20, and subagents were unlimited. Google session seats used to default to 10. Google accounts with explicit concurrency keep it, but their session seats switch to the new values.
+- **Sync the Gemini host files**: on machines with a Gemini host, update `scripts/gemini-host.py`, `scripts/gemini-maintenance.py` and the new `config/capacity-defaults.json` together, then restart the host. Without the new file the host fails to start.
+- **Upgrading from v2.0.246**: no database migrations or other breaking changes. Blue-green upgrades are possible.
+- **Upgrading from earlier versions**: run `deploy/bluegreen/bg-deploy.sh --restart` during off-peak hours instead of a blue-green switch, because proxy egress moves to separate containers. After the upgrade, confirm that all `kin-cp-egress-*` containers are running. If they fail to start, set `KIN_EGRESS_RUNTIME=process` in `.env` and recreate the control plane container. Also check the redaction rules for invalid regexes first and update `scripts/gemini_host_account.py`; see the v2.0.246 notes.
+
+## 2.0.246 — 2026-12-22
+
+## Summary
+
+Personal Google unified login accounts are no longer misjudged as using an unsupported client during initialization. Redaction rules set in the panel now actually apply, and control plane restarts no longer interrupt the slots’ proxy network.
+
+## Highlights
+
+- **Google unified login accounts**: requests for eligibility, models and quota now include the account identifier Google requires, so accounts with an assigned project can read their plan and project directly. For one account, queries succeeded once the identifier was added; the full initialization flow has not yet been tested with real accounts. (#4898)
+- **Redaction rules take effect**: custom rules, the allowlist and “Ignore case” in the panel used to be saved without working. They are now applied. When saving, an invalid regex is reported along with the rule it belongs to. (#4893)
+- **Proxy egress runs independently**: in Docker Compose deployments each proxy egress is now a separate container, so restarting the control plane no longer cuts the slots’ proxy network. (#4883)
+- **“Endpoint” column in logs**: the logs page shows the method and path of every request. (#4888)
+
+## Bug fixes
+
+- **Sessions wrongly blocked for ten minutes**: a request referring to a tool that no longer exists no longer blocks the whole session. Once the client is fixed, it can resend right away. (#4879)
+- **Occasional blue-green switch failures**: a new instance that receives the switch signal just after becoming ready no longer exits. (#4880)
+- **Slow VM page**: while the proxy pool is being saved, the list and diagnostics wait at most half a second, then show the previous data. (#4883)
+- **Leftovers after deleting a slot**: scheduling, stickiness and group pool records are now removed too, so a slot recreated with the same ID does not inherit old state. (#4883)
+- **Conflicting group pool and key changes**: simultaneous edits now report a conflict instead of overwriting each other. A failed group pool deletion no longer disconnects active sessions prematurely. (#4883)
+
+## Internal improvements
+
+- **Less memory allocation contention**: the all-Rust control plane may use more allocation arenas by default. This reduces waiting under high concurrency and may slightly increase memory usage. (#4879)
+- **Extension points**: backend routes and frontend pages have reserved places for extensions. None are enabled and existing features are unchanged. (#4882, #4888)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.246`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.56` (`payload-2026.12.22-gemini-0.6.56`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Plan for a brief outage**: this release has no database migrations, but proxy egress moves from the control plane process to separate containers. Run `deploy/bluegreen/bg-deploy.sh --restart` during off-peak hours. Local slots using a proxy disconnect briefly and recover automatically. A blue-green switch is not recommended this time: the old instance holds the egress ports until it exits, the new egress cannot start, and scheduling to these slots may be paused.
+- **Check proxy egress after upgrading**: confirm that all `kin-cp-egress-*` containers are running. If they fail to start, set `KIN_EGRESS_RUNTIME=process` in `.env` and recreate the control plane container to return to the old mode. Separate containers are already used on one production server, but the transition from the old mode has not been tested in practice.
+- **Check redaction rules first**: if redaction is enabled, rules that previously did nothing will start masking content. If an invalid regex is saved, requests return `503`; fix or delete it first. Old sessions with signed thinking content return `409` when a rule matches and must be started anew.
+- **Sync the host scripts**: on machines with a Gemini host, update `gemini_host_account.py` to this release and restart the Gemini host for the unified login fix to take effect.
+- **Machines short on memory**: set `MALLOC_ARENA_MAX=2` in `.env` to restore the previous limit.
+
+## 2.0.245 — 2026-12-22
+
+## Summary
+
+When Google account initialization fails, you can now see which step it stopped at and retry step by step. Codex accounts with only a weekly quota become available promptly once it resets, and usage is less likely to be lost during upgrades with downtime.
+
+## Highlights
+
+- **Google account initialization**: results of the first check, activation, waiting and recheck are recorded in order. If a step fails or times out, the email already obtained is kept. The retry endpoint has a new `single_step` parameter to run one step at a time; it is off by default and the automatic flow is unchanged. Not yet tested with real accounts. (#4877)
+- **Claude model preset comparison**: model settings list the differences between current parameters and this release’s presets. Apply them one by one without a full reset. Existing settings are not changed automatically. (#4857)
+- **Browser desktop**: Firefox is now available alongside Chromium, with separate logins. If one browser is blocked during account login, try the other. (#4860)
+- **Slots emulating macOS**: CRAG 6.0.43 keeps your own working and memory directories as they are, so Claude Code no longer uses the wrong directory on your Linux machine. (#4876)
+- **Key scope (API only)**: one key can grant access to accounts and group pools of several platforms and falls back to channels in the same pool when an account fails. The panel page is not available yet; keys created on the current page still follow the old rules. (#4853, #4881)
+
+## Bug fixes
+
+- **Google login finished too early**: receiving the placeholder project `default-cli-project` is no longer treated as a completed login. (#4877)
+- **Slow recovery of weekly-only Codex accounts**: after the quota resets, accounts with only a weekly quota are no longer held back by an old cooldown. Quota messages list only the limits that are actually used up. (#4730)
+- **Lost usage records**: during shutdown or a blue-green switch, the gateway waits for usage logs being written to reach the database. On timeout it reports how many are unconfirmed. (#4874)
+- **Valid keys returned 503**: on older databases missing group pool tables, billing reconciliation no longer makes valid keys return `503`. (#4871)
+- **Codex requests during switches and upgrades**: if the Codex connection drops briefly during a blue-green switch, the gateway waits for it to reconnect, reducing `502` errors. Environments still running a Node control plane update the database before restoring session bindings. (#4856, #4855)
+- **Desktop clipboard**: pasting works in the first seconds after connecting and no longer lags after a period of inactivity. (#4858)
+- **Fable concurrency display**: VM details no longer show the obsolete “Concurrency 0/4”. Use the number of simultaneous requests instead. (#4878)
+
+## Internal improvements
+
+- **Gateway stack usage**: handling requests uses less stack space, and debug builds no longer overflow the stack in tests. (#4869)
+
+## Component versions and default architecture
+
+| Component | Version and defaults |
+|---|---|
+| vm2api | `v2.0.245`, all-Rust panel by default, Rust data plane for all platforms |
+| CRAG | `6.0.43` (`payload-2026.12.22-crag-6.0.43`) |
+| CRAGGemini | `0.6.55` (`payload-2026.12.22-gemini-0.6.55`) |
+| Codex kernel | `0.5.25` (`payload-2026.12.22-codex-kernel-0.5.25`) |
+| Claude Code | `2.1.354` |
+| AGY | `1.6.0` (`AGY_SUPPORTED` updated to match) |
+
+## Upgrade notes
+
+- **Brief outage required**: this release adds database migration `061_key_resource_scope.sql`. Zero-downtime blue-green upgrades are not possible; run `deploy/bluegreen/bg-deploy.sh --restart`.
+- **Sync the host scripts**: on machines with a Gemini host, update `gemini-host.py` and `gemini_host_account.py` to this release together. Only then do the new initialization records and step-by-step retry take effect.
+- **CRAG kernel**: after the upgrade the default CRAG package on the host is automatically replaced with `6.0.43`, even on machines manually rolled back to `6.0.42`. For existing slots, check the version on the kernel management page. Keys are unchanged.
+- **Browser desktop**: Firefox and the clipboard fix become available after the desktop image is published and the desktop container is recreated.
+- **Check keys before rolling back**: keys created under the new rules with a restricted scope or group pools are rejected by the old version. If the risk fallback pool contains an enabled API channel, all other new-rule keys stop working too. Old-rule keys and image-only keys are unaffected.
+- **Temporarily more database queries**: the key authentication cache format has changed, so it is reloaded from the database after the upgrade.
+- **Occasional save conflicts**: saving risk fallback settings and keys at the same time may report a conflict once. Retry.
+
 ## 2.0.244 — 2026-12-22
 
 ## Summary

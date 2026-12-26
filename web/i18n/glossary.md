@@ -112,3 +112,16 @@
 | 终价 | final price | итоговая цена | |
 | 目录价 | list price | цена по каталогу | |
 | 实际价 | usage-based price | цена по расходу | |
+| 思考签名 | thinking signature | подпись рассуждений | |
+| 清洗 | sanitization | очистка | |
+| 业务流量 | live traffic | рабочий трафик | |
+| 复测 | retest | повторная проверка | |
+| 免打扰时段 | quiet hours | часы тишины | |
+| 证据文件 | evidence files | файлы диагностики | |
+| 首字 | first token | первый токен | |
+| 输出中断 | output interruption | обрыв вывода | |
+| 音频探针 | audio probe | аудиопроверка | |
+| 待办 | To-do | Задачи | |
+| 方格树 | Tile tree | Дерево плиток | |
+| 简明巡检 | Quick overview | Краткий обзор | |
+| 详细运维 | Detailed operations | Подробное управление | |

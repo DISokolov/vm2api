@@ -10,8 +10,7 @@
 
 use crate::claude::{
     SlotCtx, build_active_hours_window, build_vm_runtime_capabilities, format_node_key,
-    is_concurrency_pinned, is_soft_quota_temp_park_reason, normalize_model_allowlist,
-    temp_unschedulable_state,
+    is_soft_quota_temp_park_reason, normalize_model_allowlist, temp_unschedulable_state,
 };
 use crate::codex_quota_record::{self, FieldValue, newest_codex_reading};
 use crate::credential_weight::resolve_credential_schedule_level;
@@ -722,9 +721,10 @@ pub fn backfill_codex_runtime_extra(
     let [five_role, week_role] = runtime_window_roles(&merged_extra, present);
     // Resolve against the original reset/window clock before introducing the
     // SQL clock. A relative offset alone cannot supersede an absolute column.
-    let has_boundary = |reset| {
-        matches!(fields.get(reset).map(|field| &field.value),
-            Some(FieldValue::Window(w)) if !w.absolute_reset().is_null())
+    let has_boundary = |reset| match fields.get(reset).map(|field| &field.value) {
+        Some(FieldValue::Cleared5h) => true,
+        Some(FieldValue::Window(w)) => !w.absolute_reset().is_null(),
+        _ => false,
     };
     #[allow(clippy::too_many_arguments)]
     let backfill_window = |extra: &mut Map<String, Value>,
@@ -1564,19 +1564,11 @@ pub fn build_codex_node(
     let owner = owner_of(vm);
 
     let policy = prop(v, "policy");
-    let policy_conc_pinned = is_concurrency_pinned(policy)
-        || (prop(policy, "concurrencyOverride") != Some(&Value::Bool(false))
-            && positive_int_or_null(prop(policy, "max_concurrency")).is_some());
-    let explicit_max_conc = (if policy_conc_pinned {
-        positive_int_or_null(coalesce(&[
-            prop(policy, "max_concurrency"),
-            prop(policy, "maxConcurrency"),
-        ]))
-    } else {
-        None
-    })
-    .or_else(|| positive_int_or_null(prop(v, "max_concurrency")))
-    .or_else(|| positive_int_or_null(prop(acct, "max_concurrency")));
+    let limits = vm2_core::routing::capacity::Capacity::resolve(ctx.routing, vm, acct, true);
+    let max_conc = limits
+        .max_concurrency()
+        .as_f64()
+        .expect("validated concurrency");
     // Codex: `(vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false`.
     let policy_sess_pinned = coalesce(&[
         prop(policy, "sessionsOverride"),
@@ -1594,13 +1586,6 @@ pub fn build_codex_node(
     } else {
         None
     };
-    // No health capabilities and no v4 slot capacity for Codex: `fallbackVmConc = defaultVmConc`.
-    let max_conc = clamp_int(
-        explicit_max_conc.map(n).as_ref(),
-        1.0,
-        256.0,
-        ctx.default_vm_conc,
-    );
     // The panel resolves inherited limits onto the VM summary. Zero is unlimited.
     let session_limit = explicit_max_sessions.or_else(|| prop(v, "max_sessions"));
     let max_sessions = if session_limit.and_then(Value::as_f64) == Some(0.0) {
@@ -1732,6 +1717,7 @@ pub fn build_codex_node(
             "max_primary_sessions": opt_num(max_primary),
             "max_subagents_per_session": opt_num(max_subagents),
             "max_rpm": opt_num(max_rpm),
+            "sticky_overflow": limits.sticky_overflow(),
         }),
     );
     node.insert("enabled".into(), json!(enabled));
@@ -1909,6 +1895,12 @@ pub fn codex_telemetry_update(
         if stamps.iter().chain(&resets).any(Option::is_some) {
             m.insert("codex_window_sampled_at_ms".into(), json!(stamps));
             m.insert("codex_reset_sampled_at_ms".into(), json!(resets));
+            if matches!(
+                picked.get(QuotaField::Reset5h).map(|s| &s.value),
+                Some(FieldValue::Cleared5h)
+            ) {
+                m.insert("quota_reset_5h_at_ms".into(), Value::Null);
+            }
             for (field, boundary, used, reset) in [
                 (
                     QuotaField::Window5h,
@@ -1925,6 +1917,10 @@ pub fn codex_telemetry_update(
             ] {
                 *used = match picked.get(field).map(|s| &s.value) {
                     Some(FieldValue::Window(w)) => w.used_percent,
+                    Some(FieldValue::Cleared5h) => {
+                        m.insert("codex_5h_absent".into(), json!(true));
+                        Some(0.0)
+                    }
                     _ => None,
                 };
                 *reset = match picked.get(boundary).map(|s| &s.value) {
@@ -2102,7 +2098,6 @@ mod codex_credits_tests {
             health: None,
             now: 1_700_000_000_000.0,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2238,7 +2233,6 @@ mod codex_credits_tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2276,7 +2270,6 @@ mod codex_credits_tests {
             health: None,
             now: 1_700_000_000_000.0,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2342,7 +2335,6 @@ mod codex_credits_tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2385,7 +2377,6 @@ mod codex_credits_tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: None,
             default_subagents: None,
@@ -2501,7 +2492,6 @@ mod codex_credits_tests {
             health: None,
             now,
             reset_priority: true,
-            default_vm_conc: 4.0,
             default_vm_rpm: None,
             default_primary_sessions: Some(2.0),
             default_subagents: Some(3.0),

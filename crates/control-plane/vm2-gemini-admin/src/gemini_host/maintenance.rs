@@ -13,7 +13,7 @@ use std::time::Duration;
 use vm2_catalog::gemini_policy::js;
 
 pub const DEFAULT_MAINTENANCE_SOCKET: &str = "/run/vm2api-gemini-maintenance/control.sock";
-pub const MAX_MAINTENANCE_RESPONSE_BYTES: usize = 256 * 1024;
+pub const MAX_MAINTENANCE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAINTENANCE_TIMEOUT: Duration = Duration::from_millis(8_000);
 pub const MAINTENANCE_ROOT: &str = "/api/panel/gemini/maintenance";
 pub const ACTIONS: &[&str] = &[
@@ -609,6 +609,24 @@ fn fail(status: u16, code: &str) -> PanelAnswer {
         status,
         body: Value::Object(m),
     }
+}
+
+/// On the "maintenance service unreachable" status answer only, add `host_installed`:
+/// `install.sh` creates `share/gemini` when it sets the Google host up. `false` = plainly
+/// absent; `null` = it could not be read, so nobody knows.
+pub fn note_host_installed(body: &mut Value, install_dir: &std::path::Path) {
+    let Some(data) = body.get_mut("data").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if data.get("code").and_then(Value::as_str) != Some("gemini_maintenance_unavailable") {
+        return;
+    }
+    let installed = match std::fs::metadata(install_dir.join("share").join("gemini")) {
+        Ok(meta) => Value::from(meta.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Bool(false),
+        Err(_) => Value::Null,
+    };
+    data.insert("host_installed".into(), installed);
 }
 
 /// Jobs that let the host maintenance bundle fetch or swap the CRAGGemini payload and its `agy`.

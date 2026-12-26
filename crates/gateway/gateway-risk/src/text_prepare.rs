@@ -22,15 +22,29 @@ const MAX_RUN: usize = 64 * 1024;
 const MAX_DECODED: usize = 64 * 1024;
 const MAX_SEGMENTS: usize = 8;
 const MAX_PASSES: usize = 3;
-const STATE_OMIT_MARKER: &str = "\n...[omitted]...\n";
-
 /// Normalize text matching `src/lib/core/distill-detect.mjs` (`normalizeText`):
 /// lowercase, collapse whitespace runs to a single space, collapse `\<space>` to `\`, and trim.
 pub fn normalize_text(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let lowered = input.to_lowercase();
+    normalize_lowered(&input.to_lowercase()).into_owned()
+}
+
+// Distill also searches the uncollapsed lowercase document. Borrow it if
+// whitespace normalization would not change a byte.
+pub(crate) fn normalize_lowered(lowered: &str) -> Cow<'_, str> {
+    let lowered = lowered.trim();
+    if lowered.is_ascii()
+        && !lowered.contains("  ")
+        && !lowered.contains("\\ ")
+        && !lowered
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'\t'..=b'\r'))
+    {
+        return Cow::Borrowed(lowered);
+    }
     let mut collapsed = String::with_capacity(lowered.len());
     let mut in_ws = false;
     for ch in lowered.chars() {
@@ -44,12 +58,11 @@ pub fn normalize_text(input: &str) -> String {
             collapsed.push(ch);
         }
     }
-    let trimmed = collapsed.trim();
-    if !trimmed.contains("\\ ") {
-        return trimmed.to_owned();
+    if !collapsed.contains("\\ ") {
+        return Cow::Owned(collapsed);
     }
     // Mirror `.replace(/\\\s+/g, '\\')` after `\s+` was already collapsed to `' '`.
-    trimmed.replace("\\ ", "\\")
+    Cow::Owned(collapsed.replace("\\ ", "\\"))
 }
 
 /// Clip a string to at most `max_chars` characters, preserving head (~25%, capped at 4096) and tail.
@@ -68,35 +81,11 @@ pub fn clip_head_tail(text: &str, max_chars: usize) -> String {
     format!("{head}\n{tail}")
 }
 
-/// Preserve both initial task intent (head ~30%) and latest user turn (tail ~70%)
-/// when a long document exceeds `max_chars` (>= 1024). Matches `sliceJevState`.
-pub fn slice_jev_state(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return text.to_owned();
-    }
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars < 1024 {
-        return text.chars().skip(total - max_chars).collect();
-    }
-    let marker_len = STATE_OMIT_MARKER.chars().count();
-    let budget = max_chars.saturating_sub(marker_len);
-    let head_len = ((budget as f64) * 0.3).floor() as usize;
-    let tail_len = budget.saturating_sub(head_len);
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(total - tail_len).collect();
-    format!("{head}{STATE_OMIT_MARKER}{tail}")
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+fn find_reminder_tag(haystack: &str, needle: &str) -> Option<usize> {
+    debug_assert!(needle.starts_with('<'));
+    haystack
+        .match_indices('<')
+        .find_map(|(i, _)| starts_with_ignore_ascii_case(&haystack[i..], needle).then_some(i))
 }
 
 fn parse_reminder_open_tag(text: &str, open_idx: usize) -> Option<(usize, Option<&str>)> {
@@ -137,7 +126,7 @@ fn find_matching_id_reminder_close(after: &str, expected_hex_id: &str) -> Option
     let bytes = after.as_bytes();
     let id_len = expected_hex_id.len();
     let mut offset = 0usize;
-    while let Some(rel) = find_ascii_case_insensitive(&after[offset..], REMINDER_CLOSE_PREFIX) {
+    while let Some(rel) = find_reminder_tag(&after[offset..], REMINDER_CLOSE_PREFIX) {
         let pos = offset + rel;
         let mut i = pos + REMINDER_CLOSE_PREFIX.len();
         if i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -164,14 +153,14 @@ fn find_matching_id_reminder_close(after: &str, expected_hex_id: &str) -> Option
 /// `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">` blocks.
 /// Unclosed or mismatched-ID openers stay literal text. Matches `stripReminders` in `jev-prepare.mjs`.
 pub fn strip_reminders(text: &str) -> String {
-    if find_ascii_case_insensitive(text, REMINDER_OPEN_PREFIX).is_none() {
+    if find_reminder_tag(text, REMINDER_OPEN_PREFIX).is_none() {
         return text.to_owned();
     }
     let mut rest = text;
     let mut out = String::with_capacity(text.len());
     let mut saw_valid_open = false;
     loop {
-        let Some(open) = find_ascii_case_insensitive(rest, REMINDER_OPEN_PREFIX) else {
+        let Some(open) = find_reminder_tag(rest, REMINDER_OPEN_PREFIX) else {
             out.push_str(rest);
             break;
         };
@@ -193,7 +182,7 @@ pub fn strip_reminders(text: &str) -> String {
                 out.push_str(&rest[..open + open_len]);
                 rest = after;
             }
-        } else if let Some(close) = find_ascii_case_insensitive(after, REMINDER_CLOSE) {
+        } else if let Some(close) = find_reminder_tag(after, REMINDER_CLOSE) {
             out.push_str(&rest[..open]);
             rest = &after[close + REMINDER_CLOSE.len()..];
         } else {
@@ -339,7 +328,7 @@ fn decode_b64_text(run: &str) -> Option<String> {
 
 fn expand_once(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::new();
     let mut last = 0usize;
     let mut decoded = 0usize;
     let mut segments = 0usize;
@@ -404,15 +393,23 @@ impl Default for PrepareOptions {
 }
 
 pub fn prepare_intercept_text(text: &str, opts: PrepareOptions) -> String {
-    let mut out = text.to_owned();
-    if opts.strip_reminders {
-        out = strip_reminders(&out);
+    let mut out = Cow::Borrowed(text);
+    if opts.strip_reminders && out.contains('<') {
+        out = Cow::Owned(strip_reminders(&out));
     }
-    if opts.strip_environment {
-        out = strip_environment_section(&out);
+    if opts.strip_environment && out.contains("# Environment") {
+        out = Cow::Owned(strip_environment_section(&out));
     }
     if opts.expand_base64 {
-        out = expand_base64(&out);
+        for _ in 0..MAX_PASSES {
+            match expand_once(&out) {
+                Some(next) if next != out => out = Cow::Owned(next),
+                _ => break,
+            }
+        }
+    }
+    if out.trim().len() == out.len() {
+        return out.into_owned();
     }
     out.trim().to_owned()
 }
@@ -1348,6 +1345,17 @@ mod tests {
     use super::*;
     use gateway_ir::{RoutingFacts, SystemDirective};
     use serde_json::json;
+
+    #[test]
+    fn long_reminder_search_preserves_unicode_and_mixed_case_offsets() {
+        let prefix = "普通 <文字> λ".repeat(1500);
+        let text = format!("{prefix}<SyStEm-ReMiNdEr>hidden</SYSTEM-REMINDER>后续");
+        let pos = find_reminder_tag(&text, REMINDER_OPEN_PREFIX).unwrap();
+        assert_eq!(pos, prefix.len());
+        assert_eq!(strip_reminders(&text), format!("{prefix}后续"));
+        let partial = format!("{prefix}<SyStEm-ReMiNdEr");
+        assert_eq!(strip_reminders(&partial), partial);
+    }
 
     #[test]
     fn truncate_first_tokens_utf8_handles_cjk_ascii_emoji_and_8000_cap_from_head_only() {

@@ -13,7 +13,6 @@
 //!   sticky sessions, daily session gate, thinking owners, evidence files, notify audit). F4/F5
 //!   writes return `vm2_core::Committed<T>` carrying the invalidation Node's
 //!   `onDbTablesMutated` would have sent ([`cache::table_prefixes`]).
-//! - [`log_writer`]: usage / attempt / debug batch writer, one lane per request id.
 //! - [`flushers`]: billing, quota, JEV usage and credential-lifecycle batch writers.
 //! - [`usage_logs_view`]: keyset-paginated `usage_logs` reads for the log page.
 //!
@@ -31,7 +30,6 @@ pub mod config;
 pub mod error;
 pub mod flushers;
 pub mod jscompat_local;
-pub mod log_writer;
 pub mod loose;
 pub mod migrations;
 pub mod pool;
@@ -41,6 +39,7 @@ pub mod sql_split;
 pub mod time;
 pub mod usage_health;
 pub mod usage_logs_view;
+mod uuid;
 
 pub use error::{Result, StoreError};
 
@@ -72,7 +71,6 @@ pub(crate) struct StoreInner {
     pub secret: SecretBox,
     pub guards: Arc<repos::refusal_guards::GuardSnapshotCell>,
     pub jev_next_prune_at: std::sync::atomic::AtomicI64,
-    pub panel_sessions_last_prune_at: std::sync::atomic::AtomicI64,
     pub direct_links: repos::cluster_nodes::DirectLinksCache,
     pub thinking_owners: repos::thinking_owners::OwnerCaches,
 }
@@ -80,10 +78,20 @@ pub(crate) struct StoreInner {
 /// Cheap-to-clone handle shared by every repository.
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) key_hook: Option<Arc<dyn repos::api_keys::KeyWriteHook>>,
     pub(crate) inner: Arc<StoreInner>,
+    key_scope_guard: Option<repos::api_keys::KeyScopeGuard>,
 }
 
 impl Store {
+    /// Restrict just this request's writes, never other handles sharing the same pool.
+    pub fn with_key_scope_guard(&self, guard: repos::api_keys::KeyScopeGuard) -> Self {
+        Self {
+            key_scope_guard: Some(guard),
+            ..self.clone()
+        }
+    }
+
     pub fn new(db: Db, clock: SharedClock, cache_config: CacheConfig, secret: SecretBox) -> Store {
         let hub = CacheHub::new(cache_config);
         let caches = Caches {
@@ -110,6 +118,8 @@ impl Store {
             });
         }
         Store {
+            key_scope_guard: None,
+            key_hook: None,
             inner: Arc::new(StoreInner {
                 db,
                 clock,
@@ -118,7 +128,6 @@ impl Store {
                 secret,
                 guards,
                 jev_next_prune_at: std::sync::atomic::AtomicI64::new(0),
-                panel_sessions_last_prune_at: std::sync::atomic::AtomicI64::new(i64::MIN / 2),
                 direct_links: Default::default(),
                 thinking_owners: Default::default(),
             }),
@@ -173,6 +182,14 @@ impl Store {
     pub fn groups(&self) -> repos::groups::GroupsRepo {
         repos::groups::GroupsRepo::new(self.clone())
     }
+    /// Clone a request-local handle. The shared store and other requests retain their own policy.
+    pub fn with_key_hook(&self, hook: Arc<dyn repos::api_keys::KeyWriteHook>) -> Self {
+        Self {
+            key_hook: Some(hook),
+            ..self.clone()
+        }
+    }
+
     pub fn api_keys(&self) -> repos::api_keys::ApiKeysRepo {
         repos::api_keys::ApiKeysRepo::new(self.clone())
     }
@@ -184,9 +201,6 @@ impl Store {
     }
     pub fn vm_pools(&self) -> repos::vm_pools::VmPoolsRepo {
         repos::vm_pools::VmPoolsRepo::new(self.clone())
-    }
-    pub fn panel_sessions(&self) -> repos::panel_sessions::PanelSessionsRepo {
-        repos::panel_sessions::PanelSessionsRepo::new(self.clone())
     }
     pub fn plugins(&self) -> repos::plugins::PluginsRepo {
         repos::plugins::PluginsRepo::new(self.clone())
@@ -227,9 +241,6 @@ impl Store {
     pub fn backup_records(&self) -> repos::backup_records::BackupRecordsRepo {
         repos::backup_records::BackupRecordsRepo::new(self.clone())
     }
-    pub fn redeem_codes(&self) -> repos::redeem_codes::RedeemCodesRepo {
-        repos::redeem_codes::RedeemCodesRepo::new(self.clone())
-    }
     pub fn vms(&self) -> repos::vms::VmsRepo {
         repos::vms::VmsRepo::new(self.clone())
     }
@@ -246,12 +257,6 @@ impl Store {
     }
     pub fn credential_lifecycles(&self) -> repos::credential_lifecycles::CredentialLifecyclesRepo {
         repos::credential_lifecycles::CredentialLifecyclesRepo::new(self.clone())
-    }
-    pub fn sticky_sessions(&self) -> repos::sticky_sessions::StickySessionsRepo {
-        repos::sticky_sessions::StickySessionsRepo::new(self.clone())
-    }
-    pub fn daily_session_gate(&self) -> repos::daily_session_gate::DailySessionGateRepo {
-        repos::daily_session_gate::DailySessionGateRepo::new(self.clone())
     }
     pub fn thinking_owners(&self) -> repos::thinking_owners::ThinkingOwnersRepo {
         repos::thinking_owners::ThinkingOwnersRepo::new(self.clone())

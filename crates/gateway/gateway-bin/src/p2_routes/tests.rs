@@ -1,6 +1,160 @@
 use super::*;
 
 #[test]
+fn panel_redaction_rules_words_and_allow_reach_gateway() {
+    use vm2_core::routing::normalize::normalize_redaction;
+
+    let mut config = json!({
+        "enabled": true, "secrets": false, "personal": false,
+        "words": ["Nightjar", "Public"], "wordsAnyCase": true, "allow": ["PUBLIC", "oc_abcd1234"],
+        "rules": [{"kind": "demo-key", "prefix": " oc_ "}, {"kind": "ref", "regex": "ID=([0-9]+)"}]
+    });
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut body = json!([
+        "oc_aB-1_234.txt oc_1234567 OC_WXYZ1234",
+        "ID=1234 id=5678",
+        "NIGHTJAR Public oc_Abcd1234 oc_abcd12345"
+    ]);
+    let original = body.clone();
+    let (enabled, map) = prepare_redacted_action_body(&routing, &mut body).unwrap();
+    assert!(enabled);
+    assert_eq!(
+        body,
+        json!([
+            "[REDACTED_DEMO_KEY_1].txt oc_1234567 OC_WXYZ1234",
+            "ID=[REDACTED_REF_2] id=5678",
+            "[REDACTED_WORD_3] Public oc_Abcd1234 [REDACTED_DEMO_KEY_4]"
+        ])
+    );
+    gateway_sanitize::redactor::NativeRedactor::restore_json_value(&mut body, &map);
+    assert_eq!(body, original);
+
+    config["wordsAnyCase"] = json!(false);
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut text = json!("NIGHTJAR Nightjar");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "NIGHTJAR [REDACTED_WORD_1]");
+
+    config["words"] = json!(["ref=oc_", "ref"]);
+    config["allow"] = json!(["ref=oc_"]);
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut text = json!("ref=oc_abcdefgh ref=oc_");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "ref=[REDACTED_DEMO_KEY_1] ref=oc_");
+}
+
+#[test]
+fn panel_redaction_re2_ascii_classes_and_quoted_literals() {
+    let config = json!({
+        "enabled": true, "secrets": false, "personal": false,
+        "rules": [
+            {"regex": r"\bABCD\b"}, {"regex": r"tag=[\w-]+"}, {"regex": r"\Q.a+b\E"},
+            {"regex": r"\B[\W]\D\S\s\d"}
+        ]
+    });
+    let saved = vm2_panel::routing::validate::redaction_strict(Some(&config)).unwrap();
+    let mut text = json!("中文ABCD tag=a-b中文 .a+b 中１\u{3000} 3");
+    prepare_redacted_action_body(&json!({"redaction": saved}), &mut text).unwrap();
+    assert_eq!(
+        text,
+        "中文[REDACTED_CUSTOM_1] [REDACTED_CUSTOM_2]中文 [REDACTED_CUSTOM_3] [REDACTED_CUSTOM_4]"
+    );
+
+    for (pattern, literal) in [
+        (r"\<TOKEN\>", "<TOKEN>"),
+        ("[a&&b]+", "a&&b"),
+        ("[a~~b]+", "a~~b"),
+        ("a&b~c", "a&b~c"),
+        ("[^&]{4}", "abcd"),
+    ] {
+        let re = gateway_sanitize::redactor::compile_panel_rule("", pattern).unwrap();
+        assert_eq!(
+            re.find(literal).map(|m| m.as_str()),
+            Some(literal),
+            "{pattern}"
+        );
+    }
+}
+
+#[test]
+fn panel_redaction_preserves_action_references_and_image_data_only() {
+    let routing = json!({"redaction": {
+        "enabled": true, "secrets": false, "personal": false,
+        "rules": [{"prefix": "file_"}, {"regex": "[A-Za-z0-9+/]{32,}"}]
+    }});
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    let uri = format!("data:image/png;base64,{data}");
+    let mut body = json!({
+        "file_id": "file_abcdefgh", "file_ids": ["file_abcdefgh"],
+        "image": data, "image_url": "data: file_abcdefgh",
+        "images": [
+            {"image_url": "sediment://file_abcdefgh"}, {"image_url": data},
+            {"source": {"type": "base64", "media_type": "image/png", "data": data}}
+        ],
+        "reference_images": [uri], "mask": {"image_url": {"url": uri}},
+        "input": [{"content": [{"image_url": data}]}],
+        "prompt": {"variables": {"image_url": data}}, "instructions": data,
+        "text": "sediment://file_abcdefgh", "metadata": {"file_id": "file_abcdefgh", "image_url": data},
+        "tools": [{"arguments": {"file_id": "file_abcdefgh", "image_url": data}}]
+    });
+    let original = body.clone();
+    prepare_redacted_action_body(&routing, &mut body).unwrap();
+    for key in [
+        "file_id",
+        "file_ids",
+        "image",
+        "images",
+        "mask",
+        "reference_images",
+        "image_url",
+        "input",
+    ] {
+        assert_eq!(body[key], original[key]);
+    }
+    for value in [
+        &body["instructions"],
+        &body["text"],
+        &body["metadata"]["file_id"],
+    ] {
+        assert!(value.as_str().unwrap().contains("[REDACTED_"));
+    }
+    let arguments = &body["tools"][0]["arguments"];
+    assert_eq!(arguments["file_id"], body["metadata"]["file_id"]);
+    for field in [&body["prompt"]["variables"], &body["metadata"], arguments] {
+        assert_eq!(field["image_url"], body["instructions"]);
+    }
+}
+
+#[test]
+fn panel_redaction_bad_regex_rejected_on_save_and_fails_closed_on_load() {
+    for pattern in ["(?=demo)", "a*"] {
+        let config = json!({
+            "enabled": true, "secrets": false, "personal": false, "rules": [{"regex": pattern}]
+        });
+        let error = vm2_panel::routing::validate::redaction_strict(Some(&config)).unwrap_err();
+        assert_eq!(error.code, "invalid_redaction_config");
+        assert!(error.message.contains("redaction.rules[0].regex"));
+
+        let saved = vm2_core::routing::normalize::normalize_redaction(Some(&config)).unwrap();
+        let routing = json!({"redaction": saved});
+        let error = prepare_redacted_action_body(&routing, &mut json!("demo")).unwrap_err();
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[test]
+fn native_redaction_fields_keep_existing_matching_and_placeholders() {
+    let routing = json!({"redaction": {
+        "enabled": true, "secrets": false, "personal": false,
+        "words": ["Nightjar"], "words_any_case": true, "allowlist": ["Nightjar"],
+        "custom_rules": [{"mode": "prefix", "pattern": "oc_"}]
+    }});
+    let mut text = json!("oc_1.2 Nightjar NIGHTJAR");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "[[KIN_REDACT_0001]] Nightjar [[KIN_REDACT_0002]]");
+}
+
+#[test]
 fn gpt_seed_lists_gpt_63_astra_first_and_enabled() {
     let models = default_gpt_seed_models();
     assert_eq!(models[0]["id"], "gpt-6.3-astra");
@@ -443,6 +597,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                resource_routes: Vec::new(),
                 image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
@@ -531,6 +686,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id: p_origin,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                resource_routes: Vec::new(),
                 image_model_ids: None,
                 api_key_id: pool_key.id.clone(),
                 pool_binding_mode: p_mode,
@@ -833,12 +989,30 @@ fn codex_image_stream_usage_extraction_and_quota_header_forwarding() {
     let event_json = format!(
         r#"{{"type":"image_generation.completed","b64_json":"{big_b64}","usage":{{"input_tokens":120,"output_tokens":340,"total_tokens":460,"input_tokens_details":{{"text_tokens":20,"image_tokens":100}},"output_tokens_details":{{"image_tokens":340}}}}}}"#
     );
-    let (usage_opt, has_err) =
-        extract_codex_image_stream_usage(&event_json).expect("usage extracted");
-    assert!(!has_err);
-    let usage = usage_opt.expect("usage object");
+    let mut evidence = CodexImageStreamEvidence::default();
+    evidence.observe(None, &event_json);
+    assert!(evidence.delivered());
+    let usage = evidence.usage.expect("usage object");
     assert_eq!(usage["input_tokens_details"]["image_tokens"], 100);
     assert_eq!(usage["output_tokens_details"]["image_tokens"], 340);
+
+    let mut partial = CodexImageStreamEvidence::default();
+    for data in [
+        r#"{"type":"image_generation.partial_image","partial_image_b64":"a"}"#,
+        "[DONE]",
+        r#"{"usage":{}}"#,
+        r#"{"type":"image_generation.completed","b64_json":""}"#,
+    ] {
+        partial.observe(None, data);
+        assert!(!partial.delivered());
+    }
+    partial.observe(
+        Some("image_edit.completed"),
+        r#"{"url":"https://example.invalid/image"}"#,
+    );
+    assert!(partial.delivered());
+    partial.observe(Some("error"), r#"{"message":"broken"}"#);
+    assert!(!partial.delivered());
 
     let mut src = HeaderMap::new();
     src.insert(
@@ -1550,8 +1724,6 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     };
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        crate::config::DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp.clone()),
     );
 
@@ -1691,4 +1863,55 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     assert!(res_ids.iter().any(|id| id.starts_with("gpt-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("claude-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("gemini-")));
+}
+
+#[tokio::test]
+async fn pool_exhaustion_reply_is_pool_busy_without_node_details() {
+    use scheduler_proto::{DecisionExplain, ExcludeReason, ExcludedEntry, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(86_400),
+        explain: Box::new(DecisionExplain {
+            excluded: vec![ExcludedEntry {
+                pool_id: "__virtual_codex__".into(),
+                node: "codex_vm:vm-7".into(),
+                reason: ExcludeReason::QuotaExhausted,
+                detail: "7d".to_owned(),
+                transient_ban: None,
+            }],
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "60");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "pool_overloaded");
+    assert_eq!(body["error"]["message"], "号池负载过高，稍后再试");
+    let text = body.to_string();
+    for leaked in ["vm-7", "__virtual_codex__", "details", "no eligible"] {
+        assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn daily_image_limit_reply_names_the_limit_and_the_reset() {
+    use scheduler_proto::{DecisionExplain, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(76_800),
+        explain: Box::new(DecisionExplain {
+            daily_image_limit_exhausted: true,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "76800");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "daily_image_limit");
 }

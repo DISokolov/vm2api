@@ -139,14 +139,6 @@ pub fn attach(models: &Arc<PolicyStore>, host: &Arc<crate::cp_wire::host::HostPl
     });
 }
 
-/// The live `getModelPolicy().models` for every kernel.json write (`vm2_hostports::ExecDeps`).
-pub fn kernel_models(models: &Arc<PolicyStore>) -> vm2_hostports::execution::ModelPolicyModels {
-    let m = Arc::downgrade(models);
-    vm2_hostports::execution::ModelPolicyModels(Some(Arc::new(move || {
-        m.upgrade()?.claude_doc().get("models").cloned()
-    })))
-}
-
 /// `syncClaudeKernelConfigs(projectRoot, routing)`.
 pub type KernelSync = Arc<dyn Fn() + Send + Sync>;
 
@@ -594,6 +586,7 @@ impl CatalogSyncs for GatewayCatalogSyncs {
                     let before = discovered.len();
                     for env in &envs {
                         if env.get("auth_state").and_then(Value::as_str) != Some("authorized")
+                            || env.get("auth_method").and_then(Value::as_str) == Some("api_key")
                             || env.get("oauth_imported") == Some(&Value::Bool(true))
                         {
                             continue;
@@ -899,8 +892,18 @@ pub struct PanelModelCatalog {
     pub on_change: Option<crate::cp_wire::slots::ResyncCallback>,
 }
 
+// Apply the same constraints as a save. A raw seed can contain legacy actions
+// that normalize back to passthrough, leaving a perpetual diff in the editor.
+fn editable_claude_presets() -> Value {
+    vm2_catalog::claude::normalize(&json!({}), "")["models"].take()
+}
+
 #[async_trait]
 impl ModelCatalog for PanelModelCatalog {
+    fn claude_presets(&self) -> Value {
+        editable_claude_presets()
+    }
+
     fn policy(&self, platform: Platform) -> Value {
         match platform {
             Platform::Anthropic => (*self.store.claude_doc()).clone(),
@@ -1016,5 +1019,18 @@ impl ModelCatalog for PanelModelCatalog {
             official.as_array().map(Vec::as_slice),
             &mapping_keys,
         )
+    }
+}
+
+#[test]
+fn claude_editor_presets_survive_policy_normalization() {
+    let models = editable_claude_presets();
+    let saved = vm2_catalog::claude::normalize(&json!({ "models": models }), "");
+    for (id, action) in [
+        ("claude-sonnet-5-5", "passthrough"),
+        ("claude-opus-5-6", "convert_to_adaptive"),
+    ] {
+        assert_eq!(models[id]["params"]["on_enabled"], action);
+        assert_eq!(models[id]["params"], saved["models"][id]["params"]);
     }
 }

@@ -15,6 +15,24 @@ export type OpenAiDegradationSignals = {
   detail?: string | null
 }
 
+export type ProbeQuestion = {
+  name: string
+  prompt: string
+  answer: string
+}
+
+export type ProbeAudioKind = 'minimal' | 'digits' | 'custom'
+
+/** The uploaded clip without its audio. */
+export type CustomProbeAudio = {
+  filename: string
+  bytes: number
+  duration_ms: number
+  answer: string
+  prompt: string
+  updated_at: string
+}
+
 export type OpenAiDegradedConfig = {
   interval_sec: number
   model: string
@@ -23,6 +41,10 @@ export type OpenAiDegradedConfig = {
   auto_switch_proxy: boolean
   passive_detect_enabled: boolean
   restrict_on_degraded: boolean
+  test_question_on_normal?: boolean
+  custom_question?: ProbeQuestion | null
+  /** Unset on rows saved before the choice existed, which means `digits`. */
+  probe_audio?: ProbeAudioKind
   timeout_ms: number
   concurrency: number
 }
@@ -38,6 +60,7 @@ export type PluginStats = {
 }
 
 export type PluginLastRunSummary = {
+  probes?: Array<{ vm_id: string; source: string | null; detail: string }>
   method?: string
   model?: string
   total?: number
@@ -54,7 +77,11 @@ export type PluginLastRunSummary = {
   }>
 }
 
-export type PluginSummary = {
+/** A built-in plugin as the list shows it; each plugin has its own config and stats shape. */
+export type PluginSummary<
+  Config = OpenAiDegradedConfig,
+  Stats = PluginStats,
+> = {
   id: string
   name: string
   description: string
@@ -63,8 +90,8 @@ export type PluginSummary = {
   builtin: boolean
   enabled: boolean
   running: boolean
-  config: OpenAiDegradedConfig
-  default_config: OpenAiDegradedConfig
+  config: Config
+  default_config: Config
   last_run_at: string | null
   last_run_summary: PluginLastRunSummary | null
   updated_at: string | null
@@ -72,11 +99,108 @@ export type PluginSummary = {
   next_scheduled_run_at?: string | null
   /** 下一轮定时检测会探测的槽位数（降级、受限、未探测且运行中）。 */
   scheduled_target_count?: number
-  stats: PluginStats
+  stats: Stats
+}
+
+export type ClaudeTranslationMode = 'zh-en' | 'en-zh' | 's2t' | 't2s'
+
+/** Counters since the gateway process started. */
+export type ClaudeTranslationStats = {
+  /** Current turns rewritten. */
+  translated: number
+  /** Reply blocks translated back (the bilingual transcript's response side). */
+  replies?: number
+  /** Reply blocks passed through untranslated (failure, timeout or budget exhausted). */
+  reply_fallbacks?: number
+  /** Requests whose history carried verifiable segments and was projected. */
+  projected?: number
+  /** Token/cost counters of the reply side. */
+  reply_input_tokens?: number
+  reply_output_tokens?: number
+  reply_cost?: number
+  /** Translation failed and the original text was sent on. */
+  degraded: number
+  /** Translation failed and the request was rejected (`on_failure: 'reject'`). */
+  failed: number
+  retries: number
+  no_input: number
+  tool_result: number
+  english: number
+  unchanged: number
+  /** Blocks of earlier requests sent again in their translation. */
+  recalled: number
+  input_tokens: number
+  output_tokens: number
+  /** Estimate from `input_price` / `output_price`; `0` while they are unset. */
+  cost: number
+  /** Failures by code. */
+  errors: Record<string, number>
+  average_ms: number
+  p95_ms: number
+}
+
+export type ClaudeTranslationRules = Record<
+  string,
+  ClaudeTranslationMode | 'off'
+>
+
+export type ClaudeTranslationConfig = {
+  enabled: boolean
+  /** `zh-en` and `en-zh` call DeepSeek; `s2t` and `t2s` are converted locally. */
+  mode: ClaudeTranslationMode
+  /** `forward`: send the original text when the translation fails; `reject`: fail the request. */
+  on_failure: 'forward' | 'reject'
+  model: string
+  /** Root of a custom translation endpoint (empty = the built-in DeepSeek one). */
+  api_base: string
+  /** Wire protocol of the endpoint: `openai` (`/chat/completions`) or `anthropic` (`/v1/messages`). */
+  protocol: 'openai' | 'anthropic'
+  /** What selects the direction: `mode` for everything, or one kind of rule. */
+  rule_scope: 'global' | 'api_key' | 'account'
+  /** Without a rule of its own a request takes `mode`, or is not translated. */
+  rule_fallback: 'global' | 'off'
+  /** By internal key ID, never by credential. */
+  api_key_rules: ClaudeTranslationRules
+  /** By slot ID: one slot holds one Claude account. */
+  account_rules: ClaudeTranslationRules
+  timeout_ms: number
+  adaptive_prompt: boolean
+  split_prompt: boolean
+  /** Also translate Claude's replies back (the bilingual transcript's response side). */
+  translate_replies: boolean
+  /** 仅正常结束且无工具调用时合译整轮正文。 */
+  final_only: boolean
+  /** With a script-only mode, first translate the English reply into Simplified Chinese. */
+  english_fallback: boolean
+  prompt_window_ms: number
+  reply_reserve_ms: number
+  max_retries: number
+  input_price: number
+  output_price: number
+  has_key: boolean
+  key_source: 'environment' | 'database' | 'none'
+  /** A saved key the gateway can no longer decrypt (its database secret changed or is gone). */
+  key_locked?: boolean
+  /** A key can be saved only while the database secret is configured. */
+  can_store?: boolean
+}
+
+export type ClaudeTranslationPlugin = PluginSummary<
+  ClaudeTranslationConfig,
+  ClaudeTranslationStats
+>
+
+export type AnyPluginSummary =
+  PluginSummary<OpenAiDegradedConfig, PluginStats> | ClaudeTranslationPlugin
+
+export function isClaudeTranslation(
+  plugin: AnyPluginSummary | null | undefined
+): plugin is ClaudeTranslationPlugin {
+  return plugin?.id === 'claude-translation'
 }
 
 export type PluginListResponse = {
-  plugins: PluginSummary[]
+  plugins: AnyPluginSummary[]
 }
 
 export type PluginSwitchRecord = {
@@ -140,10 +264,17 @@ export type PluginRunRecord = {
   summary: PluginLastRunSummary
 }
 
-export type PluginDetail = PluginSummary & {
+export type PluginDetail<
+  Config = OpenAiDegradedConfig,
+  Stats = PluginStats,
+> = PluginSummary<Config, Stats> & {
+  custom_audio?: CustomProbeAudio | null
   slots: PluginSlotState[]
   runs: PluginRunRecord[]
 }
+
+/** What `GET /api/panel/plugins/:id` returns: `claude-translation` has no slots and no runs. */
+export type PluginDetailResponse = PluginDetail | ClaudeTranslationPlugin
 
 export type PluginRunSlotResult = {
   vm_id: string
